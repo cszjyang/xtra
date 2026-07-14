@@ -1,0 +1,67 @@
+---
+# XTRA Project .clang-format
+# Based on Google style with project-specific adjustments
+
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++17
+
+# Column limit - disabled to allow long lines
+ColumnLimit: 0
+
+# Indentation
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ContinuationIndentWidth: 4
+AccessModifierOffset: -1
+IndentCaseLabels: true
+
+# Braces
+BreakBeforeBraces: Attach
+
+# Include sorting
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+
+# Alignment
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: false
+AlignConsecutiveDeclarations: false
+AlignOperands: true
+AlignTrailingComments: true
+
+# Line breaks
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortLambdasOnASingleLine: All
+BinPackArguments: true
+BinPackParameters: true
+
+# Pointer/Reference alignment
+DerivePointerAlignment: false
+PointerAlignment: Right
+
+# Spaces
+SpaceAfterCStyleCast: false
+SpaceAfterTemplateKeyword: true
+SpaceBeforeAssignmentOperators: true
+SpaceBeforeParens: ControlStatements
+SpaceInEmptyParentheses: false
+SpacesBeforeTrailingComments: 2
+SpacesInAngles: false
+SpacesInContainerLiterals: false
+SpacesInCStyleCastParentheses: false
+SpacesInParentheses: false
+SpacesInSquareBrackets: false
+
+# Namespace
+NamespaceIndentation: None
+FixNamespaceComments: true
+
+# Other
+ReflowComments: true
+SortUsingDeclarations: true
