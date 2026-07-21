@@ -1,0 +1,4 @@
+system,total_records,throughput_txn_per_sec,p50_latency_us,p99_latency_us
+Motor,2400000,1018910,20.3685,36.5993
+Motor,10000000,974894,21.1202,36.0686
+Motor,40000000,903720,22.394,37.0029

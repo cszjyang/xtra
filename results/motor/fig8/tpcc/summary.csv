@@ -1,0 +1,4 @@
+system,total_warehouses,throughput_txn_per_sec,p50_latency_us,p99_latency_us
+Motor,24,71606.3,28.9373,3741.56
+Motor,240,62589.6,191.452,4177.83
+Motor,960,57783.8,197.013,4215.93

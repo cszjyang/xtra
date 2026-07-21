@@ -1,0 +1,4 @@
+system,total_accounts,throughput_txn_per_sec,p50_latency_us,p99_latency_us
+Motor,1200000,1682310,12.5184,19.3052
+Motor,5000000,1587280,14.4706,21.2895
+Motor,20000000,1585490,14.631,21.3085

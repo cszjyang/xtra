@@ -1,0 +1,6 @@
+system,keys_per_transaction,throughput_txn_per_sec,p50_latency_us,p99_latency_us
+Motor,1,2625620,8.98883,12.5139
+Motor,3,1325940,18.3349,22.2617
+Motor,5,954704,24.9965,30.8217
+Motor,7,749796,31.3942,38.8325
+Motor,9,623704,37.694,46.6043

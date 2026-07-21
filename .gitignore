@@ -19,5 +19,9 @@ OVMF_VARS.fd
 pid
 
 results*
+!results/
+results/*
+!results/motor/
+!results/motor/**
 
 /AGENTS.md

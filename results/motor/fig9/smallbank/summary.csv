@@ -1,0 +1,6 @@
+system,zipf_theta,throughput_txn_per_sec,p50_latency_us,p99_latency_us
+Motor,0.0,1592340,14.6865,21.2079
+Motor,0.5,1598580,14.4801,20.9424
+Motor,0.7,1616190,14.0993,20.5484
+Motor,0.9,NA,NA,NA
+Motor,0.99,NA,NA,NA
