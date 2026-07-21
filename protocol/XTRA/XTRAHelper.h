@@ -7,11 +7,13 @@
 #include <atomic>
 #include <boost/interprocess/offset_ptr.hpp>
 #include <list>
+#include <limits>
 #include <memory>
 #include <tuple>
 
 #include "common/CCHashTable.h"
 #include "common/CCSet.h"
+#include "common/CXLCacheOps.h"
 #include "common/CXLMemory.h"
 #include "common/CXL_EBR.h"
 #include "common/KVS.h"
@@ -32,12 +34,12 @@ namespace star {
  * This enables true OCC: lock-free reads, CAS-based write lock acquisition.
  *
  * Bit layout (version aligned with CoordSlot):
- * [version bits 63..12][unused 11..10][write lock 9][readers 8..1][valid 0]
+ * [version bits 63..12][unused 11..10][write lock 9][reserved 8..1][valid 0]
  *
  * Layout detail:
  * - Bits 12-63: Version counter (52 bits, same offset/mask as CoordSlot)
  * - Bits 10-11: Unused
- * - Bits 1-8 : Read lock count (local only)
+ * - Bits 1-8 : Reserved
  * - Bit 9    : Write lock (local only)
  * - Bit 0    : Valid flag (1 = valid, 0 = invalid/placeholder)
  */
@@ -88,29 +90,39 @@ struct XTRAMetadataLocal {
 };
 
 struct XTRAMetadataShared {
-  XTRAMetadataShared() : meta_word(0) {}
+  // The evaluated key domains exclude this value. It marks an invalid row while
+  // leaving UINT64_MAX available to workload-defined upper-bound sentinels.
+  static constexpr uint64_t kInvalidRowKey =
+      std::numeric_limits<uint64_t>::max() - 1;
 
-  // Valid flag
-  bool get_valid_flag() { return (meta_word & VALID_BIT_MASK) != 0; }
+  XTRAMetadataShared() = default;
 
-  void set_valid_flag() { meta_word |= VALID_BIT_MASK; }
+  bool is_valid() const { return plain_key != kInvalidRowKey; }
 
-  void clear_valid_flag() { meta_word &= ~VALID_BIT_MASK; }
-
-  uint64_t get_version() { return CoordSlot::getVersion(meta_word); }
-
-  void set_version(uint64_t version) {
-    uint64_t low_bits_mask = (1ULL << CoordSlot::kVersionOffset) - 1;
-    meta_word = (meta_word & low_bits_mask) |
-                ((version & CoordSlot::kVersionMask) << CoordSlot::kVersionOffset);
+  bool is_valid_for(uint64_t expected_plain_key) const {
+    DCHECK(expected_plain_key != kInvalidRowKey);
+    return plain_key == expected_plain_key;
   }
 
-  static constexpr uint64_t VALID_BIT_MASK = 1ull;
+  static void check_supported_plain_key(uint64_t candidate) {
+    CHECK(candidate != kInvalidRowKey)
+        << "Plain key " << candidate << " is reserved for invalid XTRA shared rows";
+  }
 
-  uint64_t meta_word{0};
+  void set_valid(uint64_t new_plain_key) {
+    check_supported_plain_key(new_plain_key);
+    plain_key = new_plain_key;
+  }
+
+  void clear_valid() { plain_key = kInvalidRowKey; }
+
+  uint64_t plain_key{kInvalidRowKey};
 
   char data[];
 };
+
+static_assert(sizeof(XTRAMetadataShared) == sizeof(uint64_t),
+              "Unexpected XTRAMetadataShared size");
 
 uint64_t XTRAMetadataLocalInit(bool is_tuple_valid);
 
@@ -143,6 +155,16 @@ class XTRAHelper {
             16, capacity, value_size);
         LOG(INFO) << "Set cache capacity for table " << i << " to " << capacity
                   << " entries (value_size=" << value_size << ")";
+      }
+    }
+  }
+
+  void refresh_index_roots() {
+    for (auto &table_partitions : cxl_tbl_vecs) {
+      for (CXLTableBase *table : table_partitions) {
+        if (table != nullptr) {
+          table->refresh_index_root();
+        }
       }
     }
   }
@@ -181,124 +203,33 @@ class XTRAHelper {
 
   // Update CXL table (shared table only)
   // row: pointer to XTRAMetadataShared in CXL
-  // version: new version to set (transaction commit timestamp)
-  void remote_update(char *row, const void *value, std::size_t value_size, uint64_t version = -1) {
+  void remote_update(char *row, const void *value, std::size_t value_size) {
     XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(row);
     void *data_ptr = smeta->data;
 
     // The caller owns the corresponding CoordSlot for writing.
-    DCHECK(smeta->get_valid_flag() == true);
+    DCHECK(smeta->is_valid());
 
-    // Update version and data together for better cache locality
-    smeta->set_version(version);
     std::memcpy(data_ptr, value, value_size);
-    // Note: clwb is deferred to remote_write_lock_release for better write combining
+    // Defer completion so the transaction can fence all remote updates once.
+    cxl_writeback_range_no_fence(row, sizeof(XTRAMetadataShared) + value_size);
+  }
+
+  void finish_remote_updates() {
+    _mm_sfence();
   }
 
   /**
    * Local meta_word layout (matches CoordSlot version offset):
-   * [version bits 63..12][unused 11..10][write lock 9][readers 8..1][valid 0]
+   * [version bits 63..12][unused 11..10][write lock 9][reserved 8..1][valid 0]
    */
 
-  static bool is_read_locked(uint64_t value) {
-    return value & (READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET);
+  static bool has_reserved_meta_bits(uint64_t value) {
+    return value & (RESERVED_BIT_MASK << RESERVED_BIT_OFFSET);
   }
 
   static bool is_write_locked(uint64_t value) {
     return value & (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-  }
-
-  static uint64_t read_lock_num(uint64_t value) {
-    return (value >> READ_LOCK_BIT_OFFSET) & READ_LOCK_BIT_MASK;
-  }
-
-  void set_read_lock_num(uint64_t &value, uint64_t reader_count) {
-    value &= ~(READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET);
-    value += (reader_count << READ_LOCK_BIT_OFFSET);
-  }
-
-  static uint64_t read_lock_max() { return READ_LOCK_BIT_MASK; }
-
-  void set_write_lock_bit(uint64_t &value) {
-    value |= (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-  }
-
-  void clear_write_lock_bit(uint64_t &value) {
-    value &= ~(WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-  }
-
-  // Take lock (read or write) and read from local table (non-shared table only)
-  // For shared tables, use remote_lock_and_read() instead
-  // write_lock: true for write lock, false for read lock (OCC mode: read is lock-free)
-  // Uses CAS for lock-free write lock acquisition
-  uint64_t local_lock_and_read(const std::tuple<MetaDataType *, void *> &row, void *dest,
-                               std::size_t size, bool write_lock, bool &success,
-                               std::atomic<uint64_t> &local_cxl_access) {
-    MetaDataType &meta = *std::get<0>(row);
-    XTRAMetadataLocal *lmeta = reinterpret_cast<XTRAMetadataLocal *>(meta.load());
-    void *src = std::get<1>(row);
-    success = false;
-
-    if (write_lock) {
-      // Write lock: use CAS to atomically check and acquire
-      // Initial load can be relaxed since CAS will re-validate
-      uint64_t current_meta_word = lmeta->meta_word.load(std::memory_order_relaxed);
-
-      // Check valid
-      if (!XTRAMetadataLocal::is_valid(current_meta_word)) {
-        return 0;
-      }
-
-      // Can't acquire if any read locks or write lock exists
-      if (is_read_locked(current_meta_word) || is_write_locked(current_meta_word)) {
-        return 0;
-      }
-
-      // Try CAS to acquire write lock
-      // Success: acquire ensures subsequent reads see data written before lock was released
-      // Failure: relaxed is sufficient, we just retry or abort
-      uint64_t new_meta_word = current_meta_word | (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-      if (!lmeta->meta_word.compare_exchange_strong(current_meta_word, new_meta_word,
-                                                    std::memory_order_acquire,
-                                                    std::memory_order_relaxed)) {
-        return 0;  // CAS failed
-      }
-
-      // Success - read data if requested
-      if (dest != nullptr) {
-        std::memcpy(dest, src, size);
-      }
-
-      success = true;
-      return remove_lock_bit(current_meta_word);
-    } else {
-      // OCC Read: lock-free optimistic read with double-check
-      uint64_t meta_word_before = lmeta->meta_word.load(std::memory_order_acquire);
-
-      // Check valid
-      if (!XTRAMetadataLocal::is_valid(meta_word_before)) {
-        return 0;
-      }
-
-      // OCC read: fail if write locked
-      if (is_write_locked(meta_word_before)) {
-        return 0;
-      }
-
-      // Read the data
-      if (dest != nullptr) {
-        std::memcpy(dest, src, size);
-      }
-
-      // Re-check version
-      uint64_t meta_word_after = lmeta->meta_word.load(std::memory_order_acquire);
-      if (is_write_locked(meta_word_after) || remove_lock_bit(meta_word_before) != remove_lock_bit(meta_word_after)) {
-        return 0;
-      }
-
-      success = true;
-      return remove_lock_bit(meta_word_after);
-    }
   }
 
   // ==================== OCC Read Functions (Execution Phase) ====================
@@ -374,8 +305,8 @@ class XTRAHelper {
       return false;
     }
 
-    // Can't acquire if any read locks or write lock exists
-    if (is_read_locked(current_meta_word) || is_write_locked(current_meta_word)) {
+    DCHECK(!has_reserved_meta_bits(current_meta_word));
+    if (is_write_locked(current_meta_word)) {
       return false;
     }
 
@@ -397,53 +328,6 @@ class XTRAHelper {
     return false;
   }
 
-  // Read a shared CXL row using CoordSlot writer ownership or an optimistic snapshot.
-  // write_lock: true to acquire writer ownership; false for an optimistic read
-  // Returns: the full CoordSlot snapshot for later validation, or 0 if failed
-  uint64_t remote_lock_and_read(char *row, void *dest, std::size_t size,
-                                bool write_lock, bool &success) {
-    XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(row);
-    void *src = smeta->data;
-    uint64_t meta_word = 0;
-    bool needRestart = false;
-    success = false;
-
-    // Total size includes metadata header + data
-    std::size_t total_size = sizeof(XTRAMetadataShared) + size;
-
-    // Acquire CoordSlot writer ownership or read an optimistic snapshot.
-    if (write_lock) {
-      global_coord_dir->writeLockOrRestart(smeta, meta_word, needRestart, total_size);
-    } else {
-      meta_word = global_coord_dir->readVersionOrRestart(smeta, needRestart, total_size);
-    }
-    if (needRestart)
-      return 0;
-
-    // Check valid flag
-    if (smeta->get_valid_flag() == false) {
-      if (write_lock) {
-        global_coord_dir->writeUnlockAbort(smeta);
-      }
-      return 0;
-    }
-
-    // Read the data
-    if (dest != nullptr) {
-      std::memcpy(dest, src, size);
-    }
-
-    // Validate the optimistic CoordSlot snapshot after reading to prevent TOCTOU.
-    if (!write_lock) {
-      global_coord_dir->validateVersionOrRestart(smeta, meta_word, needRestart);
-      if (needRestart)
-        return 0;
-    }
-
-    success = true;
-    return meta_word;
-  }
-
   // ==================== OCC Read for CXL (Execution Phase) ====================
   // OCC read from CXL table without locking (execution phase)
   // Returns: the full CoordSlot snapshot for later validation, or 0 if failed
@@ -460,8 +344,8 @@ class XTRAHelper {
     if (needRestart)
       return 0;
 
-    // Check valid flag
-    if (smeta->get_valid_flag() == false) {
+    // Check row validity.
+    if (!smeta->is_valid()) {
       return 0;
     }
 
@@ -482,13 +366,16 @@ class XTRAHelper {
   // ==================== OCC Locking for CXL (Validation Phase) ====================
   // Try to acquire CoordSlot writer ownership during the validation phase.
   // expected_meta_word: full CoordSlot snapshot recorded during execution
-  // Returns true if writer ownership was acquired successfully
+  // Returns true if writer ownership is held successfully. owns_coord_slot is
+  // true only for the write-set entry responsible for the final release.
   //
   // Uses upgradeToWriteLockOrRestart for efficiency:
   // - Validates version AND acquires lock in a single atomic operation
   // - Avoids unnecessary lock acquisition if version doesn't match
   // - Handles Coordination Directory slot collisions owned by this thread
-  bool remote_try_write_lock(char *row, std::size_t size, uint64_t expected_meta_word) {
+  bool remote_try_write_lock(char *row, std::size_t size,
+                             uint64_t expected_meta_word,
+                             bool &owns_coord_slot) {
     XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(row);
     std::size_t total_size = sizeof(XTRAMetadataShared) + size;
 
@@ -496,110 +383,22 @@ class XTRAHelper {
     // This is more efficient than writeLockOrRestart + manual version check
     uint64_t meta_word = expected_meta_word;
     bool needRestart = false;
-    global_coord_dir->upgradeToWriteLockOrRestart(smeta, meta_word, needRestart, total_size);
+    owns_coord_slot = global_coord_dir->txnUpgradeToWriteLockOrRestart(
+        smeta, meta_word, needRestart, total_size);
 
     if (needRestart)
       return false;
 
-    // Check valid flag after acquiring lock
-    if (smeta->get_valid_flag() == false) {
-      global_coord_dir->writeUnlockAbort(smeta);
+    // Check row validity after acquiring the lock.
+    if (!smeta->is_valid()) {
+      if (owns_coord_slot) {
+        global_coord_dir->writeUnlockAbort(smeta);
+        owns_coord_slot = false;
+      }
       return false;
     }
 
     return true;
-  }
-
-  // Read a shared CXL row with caching, using CoordSlot writer ownership or an
-  // optimistic snapshot. Returns the full snapshot for validation, or 0 on failure.
-  uint64_t remote_lock_and_read(std::size_t table_id, std::size_t partition_id, const void *key,
-                                void *dest, bool write_lock, char *&cxl_row, bool &success) {
-    CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-    uint64_t plain_key = target_cxl_table->get_plain_key(key);
-    std::size_t size = target_cxl_table->value_size();
-    std::size_t total_size = sizeof(XTRAMetadataShared) + size;
-
-    // Try cache first
-    CacheEntry cached_entry;
-    void *cache_value = nullptr;
-    bool cache_hit = cxl_address_cache[table_id]->get(plain_key, cached_entry, cache_value);
-
-    if (cache_hit) {
-      cxl_row = cached_entry.address;
-    } else {
-      // Cache miss: search CXL table
-      cxl_row = reinterpret_cast<char *>(target_cxl_table->search(key));
-    }
-    CHECK(cxl_row != nullptr);
-
-    XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(cxl_row);
-    void *src = smeta->data;
-    uint64_t meta_word = 0;
-    bool needRestart = false;
-    success = false;
-
-    // Acquire CoordSlot writer ownership or read an optimistic snapshot.
-    if (write_lock) {
-      global_coord_dir->writeLockOrRestart(smeta, meta_word, needRestart, total_size);
-    } else {
-      meta_word = global_coord_dir->readVersionOrRestart(smeta, needRestart, total_size);
-    }
-    if (needRestart)
-      return 0;
-
-    // TODO: check reclamation
-    // If reclamation happened, erase the cache entry and treat as cache miss
-
-    // Check valid flag
-    if (smeta->get_valid_flag() == false) {
-      if (write_lock) {
-        global_coord_dir->writeUnlockAbort(smeta);
-      }
-      return 0;
-    }
-
-    // Extract version (pure version number without lock bits) for cache
-    uint64_t version = CoordSlot::getVersion(meta_word);
-
-    // lock only
-    if (dest == nullptr) {
-      if (!cache_hit) {
-        // Valid row found, insert into cache
-        cxl_address_cache[table_id]->upsert(plain_key, CacheEntry(cxl_row, version));
-      }
-      success = true;
-      return meta_word;
-    }
-
-    // Read the data (if dest is provided)
-    if (cache_hit && cache_value != nullptr &&
-        (cached_entry.version == version || cached_entry.version >= smeta->get_version())) {
-      // Fast path: cache hit with valid data
-      // Case 1: cached version matches the CoordSlot version.
-      // Case 2: the cached data is at least as recent as the row's data version;
-      // a colliding object may have advanced this CoordSlot independently.
-
-      // Keep the cached version aligned with the CoordSlot version.
-      if (cached_entry.version != version) {
-        cxl_address_cache[table_id]->upsert(plain_key, CacheEntry(cxl_row, version));
-      }
-
-      std::memcpy(dest, cache_value, size);
-    } else {
-      // Slow path: cache miss or version mismatch, read from CXL and update cache
-      std::memcpy(dest, src, size);
-      // Validate the optimistic CoordSlot snapshot after reading to prevent TOCTOU.
-      if (!write_lock) {
-        global_coord_dir->validateVersionOrRestart(smeta, meta_word, needRestart);
-        if (needRestart)
-          return 0;
-      }
-      // Update cache with current version and value
-      cxl_address_cache[table_id]->upsert(plain_key, CacheEntry(cxl_row, version), dest);
-    }
-
-    success = true;
-    return meta_word;
   }
 
   // ==================== OCC Read with Caching for CXL (Execution Phase) ====================
@@ -637,8 +436,12 @@ class XTRAHelper {
     if (needRestart)
       return 0;
 
-    // Check valid flag
-    if (smeta->get_valid_flag() == false) {
+    // A cached address may outlive its index entry. Reject a mismatched row and
+    // abort the current transaction; on retry, resolve the key through the CXL index.
+    if (!smeta->is_valid_for(plain_key)) {
+      if (cache_hit) {
+        cache->erase(plain_key);
+      }
       return 0;
     }
 
@@ -647,12 +450,8 @@ class XTRAHelper {
 
     // Read the data
     if (dest != nullptr) {
-      if (cache_hit && cache_value != nullptr &&
-          (cached_entry.version == version || cached_entry.version >= smeta->get_version())) {
+      if (cache_hit && cache_value != nullptr && cached_entry.version == version) {
         // Fast path: use cached data
-        if (cached_entry.version != version) {
-          cxl_address_cache[table_id]->upsert(plain_key, CacheEntry(cxl_row, version));
-        }
         std::memcpy(dest, cache_value, size);
       } else {
         // Slow path: read from CXL
@@ -681,29 +480,12 @@ class XTRAHelper {
   // Try to acquire write lock on CXL table with cached address (validation phase)
   // Uses cached cxl_row address from execution phase for efficiency
   bool remote_try_write_lock(std::size_t table_id, std::size_t partition_id,
-                             char *cxl_row, uint64_t expected_meta_word) {
+                             char *cxl_row, uint64_t expected_meta_word,
+                             bool &owns_coord_slot) {
     CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
     std::size_t size = target_cxl_table->value_size();
-    return remote_try_write_lock(cxl_row, size, expected_meta_word);
-  }
-
-  // bool remote_try_write_lock_no_version(std::size_t table_id, std::size_t partition_id,
-  //                                       char *cxl_row) {
-  //   CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-  //   std::size_t size = target_cxl_table->value_size();
-  //   return remote_try_write_lock_no_version(cxl_row, size);
-  // }
-
-  // Release read lock on local table (non-shared table only)
-  // For shared tables, use remote_read_lock_release() instead
-  // In OCC mode, this is a no-op since reads don't hold locks
-  void read_lock_release(MetaDataType *meta_ptr) {
-    // OCC: No-op - reads don't acquire locks
-    return;
-  }
-
-  void remote_read_lock_release(char *row) {
-    // No-op for OCC
+    return remote_try_write_lock(cxl_row, size, expected_meta_word,
+                                 owns_coord_slot);
   }
 
   // Release write lock and update meta_word on local table (non-shared table only)
@@ -714,7 +496,7 @@ class XTRAHelper {
     XTRAMetadataLocal *lmeta = reinterpret_cast<XTRAMetadataLocal *>(meta.load());
 
     uint64_t old_value = lmeta->meta_word.load(std::memory_order_relaxed);
-    DCHECK(!is_read_locked(old_value));
+    DCHECK(!has_reserved_meta_bits(old_value));
     DCHECK(is_write_locked(old_value));
 
     if (new_value == INVALID_VERSION) {
@@ -727,7 +509,7 @@ class XTRAHelper {
       new_value = (version << XTRAMetadataLocal::VERSION_SHIFT) | valid_bit;
     }
 
-    DCHECK(!is_read_locked(new_value));
+    DCHECK(!has_reserved_meta_bits(new_value));
     DCHECK(!is_write_locked(new_value));
 
     // Atomic store to release write lock
@@ -737,30 +519,34 @@ class XTRAHelper {
   // Release write lock on CXL table (shared table only)
   // new_value: version (pure version number without lock bits) to set after unlock,
   //            or -1 to abort without updating version
-  void remote_write_lock_release(char *row, uint64_t size = 0, uint64_t new_value = INVALID_VERSION,
+  void remote_write_lock_release(char *row, uint64_t new_value = INVALID_VERSION,
                                  std::size_t table_id = 0, std::size_t partition_id = 0,
-                                 const void *key = nullptr, const void *value = nullptr) {
+                                 const void *key = nullptr, const void *value = nullptr,
+                                 bool release_coord_slot = true) {
     XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(row);
 
-    // DCHECK(smeta->get_valid_flag() == true);
-
     if (new_value != INVALID_VERSION) {
-      clwb(smeta, sizeof(XTRAMetadataShared) + size);
-
       if (key != nullptr && value != nullptr) {
         CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
         uint64_t plain_key = target_cxl_table->get_plain_key(key);
-        // Update cache with new version after write unlock
-        // new_value contains only version (no lock bits)
+        // Cache the committed value before releasing this entry's CoordSlot.
+        // new_value contains only version (no lock bits).
         cxl_address_cache[table_id]->upsert(plain_key, CacheEntry(row, new_value), value);
       }
+    }
+
+    if (!release_coord_slot) {
+      return;
+    }
+
+    if (new_value != INVALID_VERSION) {
       global_coord_dir->writeUnlock(smeta);
     } else {
       global_coord_dir->writeUnlockAbort(smeta);
     }
   }
 
-  // Validate that the CoordSlot snapshot obtained by remote_lock_and_read is current.
+  // Validate that an optimistic CoordSlot snapshot is current.
   bool validate(char *row, uint64_t meta_word) {
     bool needRestart = false;
     global_coord_dir->validateVersionOrRestart(row, meta_word, needRestart);
@@ -820,15 +606,13 @@ class XTRAHelper {
   }
 
   // Modify tuple valid bit on local table (non-shared table only)
-  // For shared tables, use remote_modify_tuple_valid_bit() instead
+  // For shared tables, use remote_set_tuple_valid() instead
   // Assumes write lock is held by caller, or tuple is currently invisible (insert placeholder).
   void modify_tuple_valid_bit(MetaDataType *meta_ptr, bool is_valid) {
     MetaDataType &meta = *meta_ptr;
     XTRAMetadataLocal *lmeta = reinterpret_cast<XTRAMetadataLocal *>(meta.load());
 
-    // Verify write lock is held
     uint64_t current_meta_word = lmeta->meta_word.load(std::memory_order_relaxed);
-    // DCHECK(is_write_locked(current_meta_word));
     DCHECK(XTRAMetadataLocal::is_valid(current_meta_word) == !is_valid);
 
     // Modify valid bit atomically
@@ -840,44 +624,43 @@ class XTRAHelper {
     }
   }
 
-  void remote_modify_tuple_valid_bit(char *row, bool is_valid, bool is_insert = false,
-                                     std::size_t table_id = 0, std::size_t partition_id = 0,
-                                     const void *key = nullptr, const void *value = nullptr) {
+  void remote_set_tuple_valid(char *row, bool is_valid, bool is_insert = false,
+                              std::size_t table_id = 0, std::size_t partition_id = 0,
+                              const void *key = nullptr, const void *value = nullptr) {
     XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(row);
 
     // The caller owns the corresponding CoordSlot for writing.
-    DCHECK(smeta->get_valid_flag() == !is_valid);
-    if (is_valid == true) {
-      smeta->set_valid_flag();
+    DCHECK(smeta->is_valid() == !is_valid);
+
+    uint64_t plain_key = XTRAMetadataShared::kInvalidRowKey;
+    if (is_valid) {
+      CHECK(key != nullptr);
+      CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
+      plain_key = target_cxl_table->get_plain_key(key);
+      smeta->set_valid(plain_key);
     } else {
-      smeta->clear_valid_flag();
+      smeta->clear_valid();
+      // The transaction fences the invalid header before releasing its slot.
+      cxl_writeback_range_no_fence(smeta, sizeof(XTRAMetadataShared));
     }
 
-    if (is_insert == true) {
-      clwb(smeta, sizeof(XTRAMetadataShared));
-      CHECK(key != nullptr && value != nullptr);
-      CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-      uint64_t plain_key = target_cxl_table->get_plain_key(key);
-      // For insert, use meta_word=0 as initial version (will be updated on commit)
+    if (is_insert) {
+      DCHECK(is_valid);
+      cxl_writeback_range(smeta, sizeof(XTRAMetadataShared));
+      CHECK(value != nullptr);
+      // Use a conservative initial cache version; a mismatch forces a refresh.
       cxl_address_cache[table_id]->upsert(plain_key, CacheEntry(row, 0), value);
     }
   }
 
   static uint64_t remove_lock_bit(uint64_t value) {
-    return value & ~(LOCK_BIT_MASK << LOCK_BIT_OFFSET);
+    return value & ~((RESERVED_BIT_MASK << RESERVED_BIT_OFFSET) |
+                     (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET));
   }
 
-  static uint64_t remove_read_lock_bit(uint64_t value) {
-    return value & ~(READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET);
-  }
+  void mark_shared_metadata_initialized() { init_finished.store(1, std::memory_order_release); }
 
-  static uint64_t remove_write_lock_bit(uint64_t value) {
-    return value & ~(WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-  }
-
-  void commit_pasha_metadata_init() { init_finished.store(1, std::memory_order_release); }
-
-  void wait_for_pasha_metadata_init() {
+  void wait_for_shared_metadata_initialization() {
     while (init_finished.load(std::memory_order_acquire) == 0)
       ;
   }
@@ -922,7 +705,8 @@ class XTRAHelper {
 
   // Used during initialization to migrate a row from local HashMap to CXL shared region.
   // After initialization, shared tables exist only in CXL (local data is cleared).
-  // Note: This is called during single-threaded initialization, so no locking needed.
+  // Each table partition has one initializer, and transactions start only after
+  // initialization completes, so row-level CoordDir ownership is unnecessary.
   migration_result move_from_hashmap_to_shared_region(ITable *table, const void *key,
                                                       const std::tuple<MetaDataType *, void *> &row) {
     MetaDataType &meta = *std::get<0>(row);
@@ -934,7 +718,7 @@ class XTRAHelper {
     uint64_t local_meta_word = lmeta->meta_word.load(std::memory_order_relaxed);
     DCHECK(XTRAMetadataLocal::is_valid(local_meta_word));  // Only valid tuples exist during initialization
     DCHECK(!is_write_locked(local_meta_word));             // No locks during init
-    DCHECK(!is_read_locked(local_meta_word));              // No locks during init
+    DCHECK(!has_reserved_meta_bits(local_meta_word));      // Reserved bits remain clear
 
     // Allocate CXL memory: metadata with data in one contiguous block
     size_t total_size = sizeof(XTRAMetadataShared) + table->value_size();
@@ -949,14 +733,8 @@ class XTRAHelper {
     // Initialize CXL metadata with standard initial values
     new (smeta) XTRAMetadataShared();
 
-    // Acquire CoordSlot writer ownership.
-    uint64_t meta_word;
-    bool needRestart;
-    global_coord_dir->writeLockOrRestart(smeta, meta_word, needRestart, total_size);
-
-    // Set valid flag (always true during initialization)
-    smeta->set_valid_flag();
-    // meta_word and locks are already initialized to 0/false by constructor
+    // Set the row key before exposing the row through the CXL index.
+    smeta->set_valid(table->get_plain_key(key));
 
     // Copy data from local to CXL
     std::memcpy(smeta->data, local_data, table->value_size());
@@ -966,17 +744,15 @@ class XTRAHelper {
     bool insert_ret = target_cxl_table->insert(key, smeta);
     DCHECK(insert_ret == true);
 
-    clwb(smeta, sizeof(XTRAMetadataShared) + table->value_size());
-
-    // Release CoordSlot writer ownership.
-    global_coord_dir->writeUnlock(smeta);
+    cxl_writeback_range(smeta, sizeof(XTRAMetadataShared) + table->value_size());
 
     return migration_result::SUCCESS;
   }
 
   // Used during initialization to migrate a row from local BTree to CXL shared region.
   // After initialization, shared tables exist only in CXL (local data is cleared).
-  // Note: This is called during single-threaded initialization, so no locking needed.
+  // Each table partition has one initializer, and transactions start only after
+  // initialization completes, so row-level CoordDir ownership is unnecessary.
   migration_result move_from_btree_to_shared_region(ITable *table, const void *key,
                                                     const std::tuple<MetaDataType *, void *> &row) {
     bool insert_ret = false;
@@ -992,7 +768,7 @@ class XTRAHelper {
       uint64_t local_meta_word = cur_lmeta->meta_word.load(std::memory_order_relaxed);
       DCHECK(XTRAMetadataLocal::is_valid(local_meta_word));  // Only valid tuples exist during init
       DCHECK(!is_write_locked(local_meta_word));             // No locks during init
-      DCHECK(!is_read_locked(local_meta_word));              // No locks during init
+      DCHECK(!has_reserved_meta_bits(local_meta_word));      // Reserved bits remain clear
 
       // Allocate CXL memory: metadata with data in one contiguous block
       size_t total_size = sizeof(XTRAMetadataShared) + table->value_size();
@@ -1007,14 +783,8 @@ class XTRAHelper {
       // Initialize CXL metadata with standard initial values
       new (cur_smeta) XTRAMetadataShared();
 
-      // Acquire CoordSlot writer ownership.
-      uint64_t meta_word;
-      bool needRestart;
-      global_coord_dir->writeLockOrRestart(cur_smeta, meta_word, needRestart, total_size);
-
-      // Set valid flag (always true during initialization)
-      cur_smeta->set_valid_flag();
-      // meta_word and locks are already initialized to 0/false by constructor
+      // Set the row key before exposing the row through the CXL index.
+      cur_smeta->set_valid(table->get_plain_key(cur_key));
 
       // Copy data from local to CXL
       std::memcpy(cur_smeta->data, cur_data, table->value_size());
@@ -1024,10 +794,7 @@ class XTRAHelper {
       insert_ret = target_cxl_table->insert(key, cur_smeta);
       DCHECK(insert_ret == true);
 
-      clwb(cur_smeta, sizeof(XTRAMetadataShared) + table->value_size());
-
-      // Release CoordSlot writer ownership.
-      global_coord_dir->writeUnlock(cur_smeta);
+      cxl_writeback_range(cur_smeta, sizeof(XTRAMetadataShared) + table->value_size());
 
       res = migration_result::SUCCESS;
     };
@@ -1074,10 +841,16 @@ class XTRAHelper {
   // may cause wasted allocation, they are rare in practice, making this more
   // efficient than lazy allocation which extends the lock window.
   bool insert_cxl_row(std::size_t table_id, std::size_t partition_id,
-                      const void *key, const void *value, char *&inserted_row) {
+                      const void *key, const void *value, char *&inserted_row,
+                      LeafVersionChange *leaf_version_change = nullptr) {
     // Get CXL table handle
     CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
     std::size_t value_size = target_cxl_table->value_size();
+
+    // Reject a reserved identity before an invalid placeholder becomes visible
+    // through the CXL index. set_valid() checks the invariant again at commit.
+    XTRAMetadataShared::check_supported_plain_key(
+        target_cxl_table->get_plain_key(key));
 
     // Step 1: Allocate CXL memory upfront (outside of B+Tree lock)
     size_t total_size = sizeof(XTRAMetadataShared) + value_size;
@@ -1094,11 +867,12 @@ class XTRAHelper {
     // Copy data to CXL
     std::memcpy(smeta->data, value, value_size);
 
-    // Set valid flag to FALSE (placeholder)
-    smeta->clear_valid_flag();
+    // Publish the complete row while its identity is still invalid, before the
+    // CXL index can expose its address. Commit later publishes only the identity.
+    cxl_writeback_range(smeta, total_size);
 
     // Step 2: Try to insert into B+Tree (short lock window)
-    if (target_cxl_table->insert(key, smeta)) {
+    if (target_cxl_table->insert(key, smeta, false, leaf_version_change)) {
       inserted_row = reinterpret_cast<char *>(smeta);
       return true;
     }
@@ -1109,28 +883,13 @@ class XTRAHelper {
   }
 
  public:
-  static constexpr int LOCK_BIT_OFFSET = 1;
-  static constexpr uint64_t LOCK_BIT_MASK = 0x1ffull;  // bits 1-9
-
-  static constexpr int READ_LOCK_BIT_OFFSET = 1;
-  static constexpr uint64_t READ_LOCK_BIT_MASK = 0xffull;  // bits 1-8
+  static constexpr int RESERVED_BIT_OFFSET = 1;
+  static constexpr uint64_t RESERVED_BIT_MASK = 0xffull;  // bits 1-8
 
   static constexpr int WRITE_LOCK_BIT_OFFSET = 9;
   static constexpr uint64_t WRITE_LOCK_BIT_MASK = 1ull;  // bit 9
 
  private:
-  static void clwb(const void *addr, uint64_t len) {
-    uintptr_t start = (uintptr_t)addr;
-    uintptr_t end = start + len;
-    uintptr_t line_size = 64;
-    uintptr_t ptr = start & ~(line_size - 1);
-    while (ptr < end) {
-      _mm_clwb((void *)ptr);
-      ptr += line_size;
-    }
-    _mm_sfence();
-  }
-
   std::size_t host_id;
 
   Context context;
@@ -1138,7 +897,7 @@ class XTRAHelper {
   // Process-local handle to CXL tables: [tableID][partitionID] -> CXLTableBase*
   std::vector<std::vector<CXLTableBase *>> &cxl_tbl_vecs;
 
-  std::atomic<uint64_t> init_finished;
+  std::atomic<uint64_t> init_finished{0};
 
   // Cache entry: stores both address and version for consistency validation
   struct CacheEntry {

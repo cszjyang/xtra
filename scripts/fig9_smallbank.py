@@ -4,7 +4,12 @@
 import sys
 from pathlib import Path
 
-from common import run_experiments, run_remote_txn_overhead_smallbank
+from common import (
+    FigureResultSession,
+    motor_reference_summary,
+    run_experiments,
+    run_remote_txn_overhead_smallbank,
+)
 
 
 MIB = 1024 * 1024
@@ -46,14 +51,21 @@ def main() -> None:
         "time_to_warmup": [10],
     }
 
-    run_experiments(
-        str(result_dir),
-        configs,
-        run_remote_txn_overhead_smallbank,
-        "Figure 9(b): SmallBank access skew",
-        compact_mode=True,
-        benchmark_name="smallbank",
-    )
+    description = "Figure 9(b): SmallBank access skew"
+    with FigureResultSession(
+        result_dir,
+        description,
+        reference_summary=motor_reference_summary("fig9", "smallbank"),
+    ) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_smallbank,
+            description,
+            compact_mode=True,
+            benchmark_name="smallbank",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

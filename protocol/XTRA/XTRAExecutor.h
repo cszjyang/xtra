@@ -68,38 +68,59 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
       // init software cache-coherence manager
       scc_manager = SCCManagerFactory::create_scc_manager(context.protocol, context.scc_mechanism);
 
-      // handle pre-migration
-      if (context.pre_migrate == "None") {
-        // do nothing
-      } else if (context.pre_migrate == "All") {
-        db.move_all_tables_into_cxl(std::bind(&MigrationManager::move_row_in, migration_manager,
-                                              std::placeholders::_1, std::placeholders::_2,
-                                              std::placeholders::_3, std::placeholders::_4));
-        // XTRA: Clear local table copies after migration to save memory
-        // Use returned record counts to set cache capacity (matching freed local DRAM)
-        auto cleared_counts = db.clear_local_tables();
-        xtra_global_helper->set_cache_capacities(cleared_counts);
-      } else if (context.pre_migrate == "NonPart") {
-        db.move_non_part_tables_into_cxl(std::bind(&MigrationManager::move_row_in, migration_manager,
-                                                   std::placeholders::_1, std::placeholders::_2,
-                                                   std::placeholders::_3, std::placeholders::_4));
-        // XTRA: Clear local table copies after migration to save memory
-        // Use returned record counts to set cache capacity (matching freed local DRAM)
-        auto cleared_counts = db.clear_local_tables();
-        xtra_global_helper->set_cache_capacities(cleared_counts);
+      /*
+       * XTRA requires its designated shared tables to be materialized in CXL
+       * before workers start. This is mandatory protocol initialization, not
+       * optional Pasha cache pre-migration, so "None" still initializes the
+       * required non-partitioned table set. "All" remains available for the
+       * existing full-table initialization mode.
+       *
+       * Fail before clearing local tables if any row cannot be initialized;
+       * otherwise workers could observe a partially populated shared table.
+       */
+      std::size_t initialized_rows = 0;
+      auto initialize_shared_row =
+          [&](ITable *table, const void *key,
+              const std::tuple<std::atomic<uint64_t> *, void *> &row,
+              bool inc_ref_cnt) -> migration_result {
+        auto result = migration_manager->move_row_in(table, key, row, inc_ref_cnt);
+        CHECK(result == migration_result::SUCCESS)
+            << "XTRA failed to initialize a required shared row"
+            << ", table_id=" << table->tableID()
+            << ", partition_id=" << table->partitionID()
+            << ", migration_result=" << static_cast<int>(result);
+        initialized_rows++;
+        return result;
+      };
+
+      if (context.pre_migrate == "All") {
+        LOG(INFO) << "XTRA initializes all tables in CXL shared memory";
+        db.move_all_tables_into_cxl(initialize_shared_row);
       } else {
-        DCHECK(0);
+        CHECK(context.pre_migrate == "None" || context.pre_migrate == "NonPart")
+            << "Unknown pre_migrate mode: " << context.pre_migrate;
+        LOG(INFO) << "XTRA initializes required shared tables in CXL memory"
+                  << " (mandatory; pre_migrate=" << context.pre_migrate << ")";
+        db.move_non_part_tables_into_cxl(initialize_shared_row);
       }
 
-      // commit metadata init
-      // Signal to other worker threads that XTRA/PASHA shared metadata (helper, managers,
-      // and CXL tables) has been initialized and is safe to use.
-      xtra_global_helper->commit_pasha_metadata_init();
+      // Reuse the released local-table footprint for XTRA's address caches.
+      auto cleared_counts = db.clear_local_tables();
+      xtra_global_helper->set_cache_capacities(cleared_counts);
+      LOG(INFO) << "XTRA shared-table initialization completed: " << initialized_rows
+                << " rows initialized";
+
+      // Discard any root-pointer cache line fetched while the shared indexes
+      // were being initialized before allowing this process to access them.
+      xtra_global_helper->refresh_index_roots();
+
+      // Publish the initialized XTRA helper, managers, and CXL tables to other workers.
+      xtra_global_helper->mark_shared_metadata_initialized();
       cxl_memory.print_stats();
     } else {
       // Non-zero workers wait until thread 0 finishes initializing the global helper and
       // related metadata so that subsequent CXL lookups/locks are safe.
-      xtra_global_helper->wait_for_pasha_metadata_init();
+      xtra_global_helper->wait_for_shared_metadata_initialization();
     }
   }
 
@@ -193,10 +214,26 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
       ITable *table = this->db.find_table(table_id, partition_id);
       std::vector<ITable::row_entity> &scan_results =
           *reinterpret_cast<std::vector<ITable::row_entity> *>(results);
+      bool scan_success = true;
+
+      auto observe_gap_leaf = [&](void *leaf_node, uint64_t leaf_version,
+                                  bool is_cxl) {
+        if (!scan_success) {
+          return;
+        }
+        if (leaf_version == INVALID_VERSION) {
+          txn.set_abort_reason(AbortReason::LEAF_VALIDATE_FAIL, table_id,
+                               partition_id);
+          scan_success = false;
+          return;
+        }
+        if (this->context.enable_phantom_detection) {
+          txn.record_leaf_node_version(leaf_node, leaf_version, is_cxl);
+        }
+      };
 
       if (xtra_global_helper->is_table_in_cxl(table_id)) {
         // OCC scan: read without locking, record leaf node versions for phantom detection
-        bool scan_success = true;
         void *last_leaf_ptr = nullptr;  // Track leaf transitions
 
         auto remote_scan_processor = [&](const void *key, void *cxl_row, bool is_last_tuple,
@@ -269,13 +306,16 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
 
         CXLTableBase *target_cxl_table =
             xtra_global_helper->get_cxl_table(table_id, partition_id);
-        target_cxl_table->scanOCC(min_key, remote_scan_processor);
+        auto gap_leaf_observer = [&](void *leaf_node, uint64_t leaf_version) {
+          observe_gap_leaf(leaf_node, leaf_version, true);
+        };
+        target_cxl_table->scanOCC(min_key, remote_scan_processor,
+                                  gap_leaf_observer);
 
         return scan_success;
       } else {
         CHECK(this->partitioner->has_master_partition(partition_id));
         // OCC scan for local tables with leaf node version tracking
-        bool scan_success = true;
         void *last_leaf_ptr = nullptr;  // Track leaf transitions
 
         auto local_scan_processor = [&](const void *key, ITable::MetaDataType *meta_ptr,
@@ -348,7 +388,10 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
           }
         };
 
-        table->scanOCC(min_key, local_scan_processor);
+        auto gap_leaf_observer = [&](void *leaf_node, uint64_t leaf_version) {
+          observe_gap_leaf(leaf_node, leaf_version, false);
+        };
+        table->scanOCC(min_key, local_scan_processor, gap_leaf_observer);
         return scan_success;
       }
     };

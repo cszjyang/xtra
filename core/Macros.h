@@ -93,7 +93,8 @@ DEFINE_string(scc_mechanism, "NoOP", "Pasha software cache-coherence mechanism")
 DEFINE_int32(time_to_run, 30, "time to run");
 DEFINE_int32(time_to_warmup, 10, "time to warm up");
 
-DEFINE_string(pre_migrate, "None", "what tuples to pre-migrate?");
+DEFINE_string(pre_migrate, "None",
+              "Pasha cache pre-migration mode; XTRA always initializes required shared tables");
 
 namespace star {
 
@@ -109,10 +110,44 @@ inline void validate_build_mode(const std::string &protocol) {
 #endif
 }
 
+inline void validate_pasha_configuration(const std::string &protocol,
+                                          const std::string &migration_policy,
+                                          const std::string &when_to_move_out) {
+  if (protocol != "TwoPLPasha" && protocol != "SundialPasha") {
+    return;
+  }
+
+  // The paper evaluates the Pasha baselines with Clock and OnDemand eviction.
+  // Tigon selects a Clock tracker from the table partition, while all tables
+  // share one host-wide HCC capacity limit. When the dataset exceeds that
+  // limit, sequential pre-migration can let the tables loaded first occupy most
+  // of the HCC space. A table loaded later is then left with little effective
+  // capacity and repeatedly evicts its own recently admitted rows, because it
+  // cannot reclaim cold rows held in other table-selected trackers.
+  //
+  // To remove this load-order-dependent cache imbalance, the implementation
+  // evaluated in the paper assigns Clock entries to trackers by key rather than
+  // by table partition. Each tracker consequently manages rows from multiple
+  // tables, allowing the Clock replacement policy to select cold victims across
+  // tables instead of repeatedly evicting rows from the table currently being
+  // pre-migrated. The mechanism is implemented only for Clock with OnDemand
+  // eviction, the policy combination used in Tigon's own evaluation. Extending
+  // it to the other inherited policies would require more extensive,
+  // policy-specific cache-management changes.
+  if (migration_policy != "Clock" || when_to_move_out != "OnDemand") {
+    LOG(FATAL) << "The AE artifact supports Pasha baselines only with "
+               << "--migration_policy=Clock and --when_to_move_out=OnDemand; requested "
+               << "migration_policy=" << migration_policy
+               << ", when_to_move_out=" << when_to_move_out;
+  }
+}
+
 }  // namespace star
 
 #define SETUP_CONTEXT(context)                                                  \
   star::validate_build_mode(FLAGS_protocol);                                   \
+  star::validate_pasha_configuration(FLAGS_protocol, FLAGS_migration_policy,    \
+                                     FLAGS_when_to_move_out);                   \
   boost::algorithm::split(context.peers, FLAGS_servers, boost::is_any_of(";")); \
   context.host_num = context.peers.size();                                      \
   context.host_id = FLAGS_id;                                                   \

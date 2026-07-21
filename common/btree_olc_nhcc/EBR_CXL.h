@@ -9,7 +9,7 @@
 
 #include "common/CXLMemory.h"
 
-namespace btreeolc_cxl_hcctable {
+namespace btreeolc_nhcc {
 
 constexpr unsigned kNumberEpochs = 3;
 
@@ -388,4 +388,4 @@ typename EBR<UpdateThreshold, Deallocator>::template ThreadBlockList<
     typename EBR<UpdateThreshold, Deallocator>::ThreadControlBlock>
     EBR<UpdateThreshold, Deallocator>::global_thread_block_list_;
 
-}  // namespace btreeolc_cxl_hcctable
+}  // namespace btreeolc_nhcc

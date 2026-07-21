@@ -4,7 +4,7 @@
 import sys
 from pathlib import Path
 
-from common import run_experiments, run_remote_txn_overhead_tpcc
+from common import FigureResultSession, run_experiments, run_remote_txn_overhead_tpcc
 
 
 MIB = 1024 * 1024
@@ -18,12 +18,19 @@ def main() -> None:
     result_root = Path(sys.argv[1]) / "fig11" / "tpcc"
     print(f"Results directory: {result_root.resolve()}")
 
+    # Store the 200/100/50/10 MiB HCC-capacity sweep under hcc/. The nhcc/
+    # run keeps a 200 MiB Coordination Directory in NHCC memory, representing
+    # the logical 0 MiB HCC point in Figure 11.
     hcc_configs = {
         "protocol": ["TwoPLPasha", "SundialPasha", "XTRA"],
         "host_num": [8],
         "worker_num": [3],
         "partition_num_per_host": [3],
-        "cross_warehouse_pair": [(60, 90)],
+        # Following TPC-C, NewOrder chooses a remote supply warehouse per
+        # Order Line. With 5--15 Order Lines per transaction, 9% is
+        # approximately 60% at the transaction level. Payment uses a
+        # per-transaction probability.
+        "cross_warehouse_pair": [(9, 90)],
         "use_cxl_trans": [1],
         "use_output_thread": [0],
         "migration_policy": ["Clock"],
@@ -44,21 +51,12 @@ def main() -> None:
         "time_to_warmup": [10],
     }
 
-    run_experiments(
-        str(result_root / "hcc"),
-        hcc_configs,
-        run_remote_txn_overhead_tpcc,
-        "Figure 11(c): TPC-C with 200/100/50/10 MiB HCC",
-        compact_mode=True,
-        benchmark_name="tpcc",
-    )
-
     nhcc_configs = {
         "protocol": ["XTRA-NHCC"],
         "host_num": [8],
         "worker_num": [3],
         "partition_num_per_host": [3],
-        "cross_warehouse_pair": [(60, 90)],
+        "cross_warehouse_pair": [(9, 90)],
         "use_cxl_trans": [1],
         "use_output_thread": [0],
         "migration_policy": ["Clock"],
@@ -74,14 +72,26 @@ def main() -> None:
         "time_to_warmup": [10],
     }
 
-    run_experiments(
-        str(result_root / "hcc0"),
-        nhcc_configs,
-        run_remote_txn_overhead_tpcc,
-        "Figure 11(c): TPC-C at 0 MiB HCC with a 200 MiB NHCC directory",
-        compact_mode=True,
-        benchmark_name="tpcc",
-    )
+    description = "Figure 11(c): TPC-C HCC capacity"
+    with FigureResultSession(result_root, description) as result_session:
+        run_experiments(
+            str(result_root / "hcc"),
+            hcc_configs,
+            run_remote_txn_overhead_tpcc,
+            "Figure 11(c): TPC-C with 200/100/50/10 MiB HCC",
+            compact_mode=True,
+            benchmark_name="tpcc",
+            result_session=result_session,
+        )
+        run_experiments(
+            str(result_root / "nhcc"),
+            nhcc_configs,
+            run_remote_txn_overhead_tpcc,
+            "Figure 11(c): TPC-C at 0 MiB HCC with a 200 MiB NHCC directory",
+            compact_mode=True,
+            benchmark_name="tpcc",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

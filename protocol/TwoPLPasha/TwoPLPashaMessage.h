@@ -211,11 +211,6 @@ class TwoPLPashaMessageHandler {
     encoder << message_piece_header;
     encoder << success << key_offset;
     responseMessage.flush();
-
-    if (migration_manager->when_to_move_out == MigrationManager::OnDemand) {
-      // after moving in the tuple, we move out tuples
-      migration_manager->move_row_out(table.partitionID());
-    }
   }
 
   static void data_migration_response_handler(MessagePiece inputPiece, Message &responseMessage,
@@ -389,11 +384,6 @@ class TwoPLPashaMessageHandler {
     encoder << message_piece_header;
     encoder << success << key_offset;
     responseMessage.flush();
-
-    if (migration_manager->when_to_move_out == MigrationManager::OnDemand) {
-      // after moving in the tuple, we move out tuples
-      migration_manager->move_row_out(table.partitionID());
-    }
   }
 
   static void data_migration_response_for_scan_handler(MessagePiece inputPiece,
@@ -612,7 +602,7 @@ class TwoPLPashaMessageHandler {
 
     // move it into CXL memory
     auto row = table.search(key);
-    migration_manager->move_row_in_and_evict_if_needed(&table, key, row, true);
+    migration_manager->move_row_in(&table, key, row, true);
 
     // prepare response message header
     auto message_size =

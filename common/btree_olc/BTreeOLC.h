@@ -290,14 +290,14 @@ class BPlusTree {
       //}
     }
 
-    void writeUnlock() {
+    uint64_t writeUnlock() {
       // if (isRWLock) {
       //     assert(getReaderCount(word.load()) < 20);
       //     //OLTP_LOG_INFO(RWSpinLatchThreadId, " writeUnlock on ", (uint64_t)this,  ", Readers:
       //     ",getReaderCount(word.load())); releaseWrite(); assert(getReaderCount(word.load()) <
       //     20);
       // } else {
-      word.fetch_add(kLockMask);
+      return word.fetch_add(kLockMask) + kLockMask;
       //}
     }
 
@@ -1532,7 +1532,11 @@ class BPlusTree {
    * return v if insert successful
    * otherwise return an existing value
    */
-  bool insert(const KeyType &k, const ValueType &v) {
+  bool insert(const KeyType &k, const ValueType &v,
+              star::LeafVersionChange *leaf_version_change = nullptr) {
+    if (leaf_version_change != nullptr) {
+      *leaf_version_change = {};
+    }
     // EBR<UpdateThreshold, Deallocator>::getLocalThreadData().enterCritical();
     // btreeolc::DeferCode c([]() { EBR<UpdateThreshold,
     // Deallocator>::getLocalThreadData().leaveCritical(); });
@@ -1627,6 +1631,7 @@ class BPlusTree {
 
     // Split leaf if full
     if (leaf->getCount() == leaf->maxEntries) {
+      const uint64_t leafVersionBefore = versionNode;
       // Lock
       if (parent) {
         parent->upgradeToWriteLockOrRestart(versionParent, needRestart);
@@ -1668,9 +1673,14 @@ class BPlusTree {
       if (parent)
         parent->writeUnlock();
 
+      if (success && leaf_version_change != nullptr) {
+        *leaf_version_change = {leaf, leafVersionBefore, star::INVALID_VERSION};
+      }
+
       return success;  // success
     } else {
       // only lock leaf node
+      const uint64_t leafVersionBefore = versionNode;
       node->upgradeToWriteLockOrRestart(versionNode, needRestart);
       if (needRestart)
         goto restart;
@@ -1683,10 +1693,13 @@ class BPlusTree {
       }
 
       success = leaf->insert(k, v, keyComp_);
-      node->writeUnlock();
+      const uint64_t leafVersionAfter = node->writeUnlock();
       // node->readUnlockOrRestart(versionParent, needRestart);
       if (success) {
         stats_.num_items++;
+        if (leaf_version_change != nullptr) {
+          *leaf_version_change = {leaf, leafVersionBefore, leafVersionAfter};
+        }
       }
       return success;  // success
     }
@@ -2588,8 +2601,10 @@ class BPlusTree {
    * leaf_node_ptr and leaf_version should be recorded for validation phase.
    * The scan ends when processor returns true or all items are traversed.
    */
-  void scanOCC(const KeyType &startKey,
-               std::function<bool(const KeyType &, ValueType &, bool, void *, uint64_t)> processor) {
+  void scanOCC(
+      const KeyType &startKey,
+      std::function<bool(const KeyType &, ValueType &, bool, void *, uint64_t)> processor,
+      const std::function<void(void *, uint64_t)> &gap_leaf_observer = {}) {
     int restartCount = 0;
     int leavesTraversed = 0;
     KeyType lowKey = startKey;
@@ -2654,6 +2669,7 @@ class BPlusTree {
 
     // Get leaf version for OCC validation
     uint64_t leafVersion = versionNode;
+    const bool tuple_callback_skipped = pos == leaf->getCount();
 
     for (unsigned p = pos; p < leaf->getCount(); ++p) {
       bool lastItem = nextLeaf == nullptr && p + 1 == leaf->getCount();
@@ -2678,9 +2694,19 @@ class BPlusTree {
     // Final validation of the leaf version
     node->checkOrRestart(versionNode, needRestart);
     if (needRestart) {
-      processor(leaf->keys_[0], leaf->values_[0], false,
-                static_cast<void *>(leaf), star::INVALID_VERSION);
+      if (gap_leaf_observer) {
+        gap_leaf_observer(static_cast<void *>(leaf), star::INVALID_VERSION);
+      } else if (leaf->getCount() > 0) {
+        processor(leaf->keys_[0], leaf->values_[0], false,
+                  static_cast<void *>(leaf), star::INVALID_VERSION);
+      }
       return;
+    }
+
+    // Tuple callbacks already report normal leaves. Only an empty/tail gap
+    // needs a separate observation for OCC phantom validation.
+    if (tuple_callback_skipped && gap_leaf_observer) {
+      gap_leaf_observer(static_cast<void *>(leaf), leafVersion);
     }
 
     leavesTraversed++;

@@ -123,7 +123,9 @@ class PolicyClock : public MigrationManager {
               const std::string when_to_move_out_str, uint64_t hw_cc_budget)
       : MigrationManager(move_from_partition_to_shared_region, move_from_shared_region_to_partition,
                          delete_and_update_next_key_info, when_to_move_out_str),
-        hw_cc_budget(hw_cc_budget) {
+        hw_cc_budget(hw_cc_budget),
+        tracker_count(partition_num) {
+    CHECK_GT(partition_num, 0);
     clock_trackers = new ClockTracker[partition_num];
     for (int i = 0; i < partition_num; i++) {
       new (&clock_trackers[i]) ClockTracker();
@@ -145,7 +147,8 @@ class PolicyClock : public MigrationManager {
   migration_result move_row_in(ITable *table, const void *key,
                                const std::tuple<MetaDataType *, void *> &row,
                                bool inc_ref_cnt) override {
-    ClockTracker &clock_tracker = clock_trackers[table->partitionID()];
+    uint64_t tracker_id = get_tracker_id(table, key);
+    ClockTracker &clock_tracker = clock_trackers[tracker_id];
     void *migration_policy_meta = nullptr;
     migration_result ret = migration_result::FAIL_OOM;
 
@@ -158,11 +161,24 @@ class PolicyClock : public MigrationManager {
     }
     clock_tracker.unlock();
 
+    if (ret == migration_result::SUCCESS &&
+        when_to_move_out == MigrationManager::OnDemand) {
+      // Run OnDemand eviction inside move_row_in(). The row key is already
+      // available here, so Clock can use the same key-derived tracker for both
+      // tracking the moved-in row and selecting a victim. If eviction were left
+      // to external callers, every point, scan, insert, and pre-migration path
+      // would need to pass the key or tracker ID to move_row_out(). Keeping
+      // capacity enforcement at the move-in boundary also follows the cache
+      // replacement abstraction: adding a row when the HCC is full triggers
+      // victim eviction.
+      move_row_out(tracker_id);
+    }
+
     return ret;
   }
 
-  bool move_row_out(uint64_t partition_id) override {
-    ClockTracker &clock_tracker = clock_trackers[partition_id];
+  bool move_row_out(uint64_t tracker_id) override {
+    ClockTracker &clock_tracker = clock_trackers[tracker_id];
     bool ret = false;
 
     clock_tracker.lock();
@@ -205,7 +221,7 @@ class PolicyClock : public MigrationManager {
 
   bool delete_specific_row_and_move_out(ITable *table, const void *key,
                                         bool is_delete_local) override {
-    ClockTracker &clock_tracker = clock_trackers[table->partitionID()];
+    ClockTracker &clock_tracker = clock_trackers[get_tracker_id(table, key)];
     void *migration_policy_meta = nullptr;
     bool need_move_out = false, ret = false;
 
@@ -223,7 +239,12 @@ class PolicyClock : public MigrationManager {
   }
 
  private:
+  uint64_t get_tracker_id(ITable *table, const void *key) const {
+    return table->get_plain_key(key) % tracker_count;
+  }
+
   uint64_t hw_cc_budget{0};
+  uint64_t tracker_count{0};
 
   ClockTracker *clock_trackers{nullptr};
 };

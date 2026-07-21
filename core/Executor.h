@@ -5,7 +5,6 @@
 #pragma once
 
 #include <chrono>
-#include <map>
 #include <thread>
 
 #include "common/BufferedFileWriter.h"
@@ -270,19 +269,6 @@ class Executor : public Worker {
               << " commit_release_lock " << this->dist_txn_commit_unlock_time_pct.avg() << " us \n";
 
     if (id == 0) {
-      // Output pendingResponses blocking statistics by rounds
-      if (!pending_response_rounds_total_pending.empty()) {
-        LOG(INFO) << "PendingResponses Blocking Statistics by Rounds:";
-        for (auto &entry : pending_response_rounds_total_pending) {
-          auto rounds = entry.first;
-          auto avg_total_pending = entry.second.avg();
-          auto avg_remote_work_time = pending_response_rounds_remote_work_time[rounds].avg();
-          LOG(INFO) << "  Rounds=" << rounds
-                    << " avg_total_pending=" << avg_total_pending
-                    << " avg_remote_work_time=" << avg_remote_work_time << " us";
-        }
-      }
-
       for (auto i = 0u; i < message_stats.size(); i++) {
         LOG(INFO) << "message stats, type: " << i << " count: " << message_stats[i]
                   << " total size: " << message_sizes[i];
@@ -415,10 +401,6 @@ class Executor : public Worker {
       dist_txn_local_work_time_pct, dist_txn_commit_replication_time_pct,
       dist_txn_remote_work_time_pct;
 
-  // Statistics for pendingResponses blocking by rounds
-  std::map<std::size_t, Percentile<uint64_t>> pending_response_rounds_total_pending;
-  std::map<std::size_t, Percentile<uint64_t>> pending_response_rounds_remote_work_time;
-
   std::unique_ptr<TransactionType> transaction;
   std::unique_ptr<TransactionType> transaction_replica;
   std::vector<std::unique_ptr<Message>> messages;
@@ -460,13 +442,6 @@ class Executor : public Worker {
       dist_txn_commit_persistence_time_pct.add(txn.get_commit_persistence_time());
       dist_txn_commit_prepare_time_pct.add(txn.get_commit_prepare_time());
       dist_txn_commit_replication_time_pct.add(txn.get_commit_replication_time());
-      // Record pendingResponses blocking statistics by rounds
-      auto rounds = txn.get_pending_response_rounds();
-      if (rounds > 0) {
-        pending_response_rounds_total_pending[rounds].add(txn.get_total_pending_responses());
-        pending_response_rounds_remote_work_time[rounds].add(txn.get_remote_work_time());
-      }
-
       // Accumulate distributed transaction latency statistics
       total_dist_txn_latency.fetch_add(latency);
       total_dist_txn_remote_work_time.fetch_add(txn.get_remote_work_time());

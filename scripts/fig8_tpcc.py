@@ -4,7 +4,12 @@
 import sys
 from pathlib import Path
 
-from common import run_experiments, run_remote_txn_overhead_tpcc
+from common import (
+    FigureResultSession,
+    motor_reference_summary,
+    run_experiments,
+    run_remote_txn_overhead_tpcc,
+)
 
 
 MIB = 1024 * 1024
@@ -27,8 +32,14 @@ def main() -> None:
         ],
         "host_num": [8],
         "worker_num": [3],
+        # Figure 8(c) uses 24, 240, and 960 warehouses in total across
+        # eight hosts. The benchmark expects the number of warehouses per host.
         "partition_num_per_host": [3, 30, 120],
-        "cross_warehouse_pair": [(60, 90)],
+        # Following TPC-C, NewOrder chooses a remote supply warehouse per
+        # Order Line. With 5--15 Order Lines per transaction, 9% is
+        # approximately 60% at the transaction level. Payment uses a
+        # per-transaction probability.
+        "cross_warehouse_pair": [(9, 90)],
         "use_cxl_trans": [1],
         "use_output_thread": [0],
         "migration_policy": ["Clock"],
@@ -43,15 +54,33 @@ def main() -> None:
         "time_to_run": [40],
         "time_to_warmup": [10],
     }
+    if len(configs["host_num"]) != 1:
+        raise ValueError(
+            "Figure 8 total-size summaries require one fixed host count"
+        )
+    host_num = configs["host_num"][0]
 
-    run_experiments(
-        str(result_dir),
-        configs,
-        run_remote_txn_overhead_tpcc,
-        "Figure 8(c): TPC-C dataset scales",
-        compact_mode=True,
-        benchmark_name="tpcc",
-    )
+    description = "Figure 8(c): TPC-C dataset scales"
+    with FigureResultSession(
+        result_dir,
+        description,
+        reference_summary=motor_reference_summary("fig8", "tpcc"),
+        summary_dimension_scales={
+            "partition_num_per_host": (
+                "total_warehouses",
+                host_num,
+            )
+        },
+    ) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_tpcc,
+            description,
+            compact_mode=True,
+            benchmark_name="tpcc",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

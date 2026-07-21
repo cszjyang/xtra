@@ -17,7 +17,7 @@ typeset num_vms=$5
 typeset configure_uncore_freq=$6
 typeset shmem_dir_numa=$7
 
-typeset mem_size_mb=31744
+typeset mem_size_mb=28672
 
 # configure UNCORE frequency and HyperThreading
 source $SCRIPT_DIR/host_setup/cxl_global.sh

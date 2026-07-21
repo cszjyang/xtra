@@ -63,8 +63,8 @@ class SCCManager {
       _mm_clflushopt((void *)ptr);
     }
 
-    // make sure clflush completes before memcpy
-    _mm_sfence();
+    // Complete cache-line invalidation before a subsequent load from the range.
+    _mm_mfence();
   }
 
   inline void clwb(const void *addr, uint64_t len) {

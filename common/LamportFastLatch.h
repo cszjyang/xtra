@@ -70,8 +70,10 @@ static_assert(LAMPORT_FLAG_BITS == 1 || LAMPORT_FLAG_BITS == 8 || LAMPORT_FLAG_B
 
 #include <atomic>
 #include <boost/interprocess/offset_ptr.hpp>
+#include <cstddef>
 #include <cstdint>
 
+#include "common/CXLCacheOps.h"
 #include "common/CXLMemory.h"
 #include "glog/logging.h"
 
@@ -97,6 +99,9 @@ extern thread_local uint32_t CoordDirHostId;
  * Flush cache line after write to make it visible to other hosts
  * Use: store -> clwb -> sfence
  * Only effective when ENABLE_LAMPORT_FAST is enabled.
+ * With fence=false, the caller must either complete the CLWB with a later
+ * fence before publishing dependent state, or ensure that delayed visibility
+ * can only cause conservative retry.
  */
 inline void cxl_flush_after_write(void *addr, bool fence = true) {
 #if ENABLE_LAMPORT_FAST
@@ -123,28 +128,25 @@ inline void cxl_invalidate_before_read(void *addr) {
 // Constants and Aligned Data Structures
 // ============================================================================
 
-/// Cache line size for alignment
-static constexpr size_t kLamportCacheLineSize = 64;
-
 /// Maximum number of hosts supported
 static constexpr size_t kMaxHosts = 8;
 
 /// Flag configuration derived from LAMPORT_FLAG_BITS
 static constexpr size_t kFlagBits = LAMPORT_FLAG_BITS;
-static constexpr size_t kFlagsPerCacheLine = (kLamportCacheLineSize * 8) / kFlagBits;
+static constexpr size_t kFlagsPerCacheLine = (kCXLCacheLineSize * 8) / kFlagBits;
 
 /**
  * Cache-line-aligned wrapper for LamportFast variables (x, y)
  * Ensures each variable occupies its own cache line to prevent RMW conflicts.
  */
-struct alignas(kLamportCacheLineSize) CacheLineAlignedInt64 {
+struct alignas(kCXLCacheLineSize) CacheLineAlignedInt64 {
   std::atomic<int64_t> value{-1};
-  char padding[kLamportCacheLineSize - sizeof(std::atomic<int64_t>)];
+  char padding[kCXLCacheLineSize - sizeof(std::atomic<int64_t>)];
 
   CacheLineAlignedInt64() : value(-1) {}
 };
 
-static_assert(sizeof(CacheLineAlignedInt64) == kLamportCacheLineSize,
+static_assert(sizeof(CacheLineAlignedInt64) == kCXLCacheLineSize,
               "CacheLineAlignedInt64 must be exactly one cache line");
 
 // ============================================================================
@@ -160,11 +162,11 @@ static_assert(sizeof(CacheLineAlignedInt64) == kLamportCacheLineSize,
  *   - 64: Word-level flags (8 per cache line)
  */
 template <size_t FlagBits>
-struct alignas(kLamportCacheLineSize) FlagCacheLine;
+struct alignas(kCXLCacheLineSize) FlagCacheLine;
 
 // Specialization for 1-bit flags (512 flags per cache line)
 template <>
-struct alignas(kLamportCacheLineSize) FlagCacheLine<1> {
+struct alignas(kCXLCacheLineSize) FlagCacheLine<1> {
   static constexpr size_t kNumFlags = 512;
   std::atomic<uint64_t> words[8];
 
@@ -203,7 +205,7 @@ struct alignas(kLamportCacheLineSize) FlagCacheLine<1> {
 
 // Specialization for 8-bit (1 byte) flags (64 flags per cache line)
 template <>
-struct alignas(kLamportCacheLineSize) FlagCacheLine<8> {
+struct alignas(kCXLCacheLineSize) FlagCacheLine<8> {
   static constexpr size_t kNumFlags = 64;
   std::atomic<uint8_t> flags[64];
 
@@ -231,7 +233,7 @@ struct alignas(kLamportCacheLineSize) FlagCacheLine<8> {
 
 // Specialization for 64-bit (8 bytes) flags (8 flags per cache line)
 template <>
-struct alignas(kLamportCacheLineSize) FlagCacheLine<64> {
+struct alignas(kCXLCacheLineSize) FlagCacheLine<64> {
   static constexpr size_t kNumFlags = 8;
   std::atomic<uint64_t> flags[8];
 
@@ -260,7 +262,7 @@ struct alignas(kLamportCacheLineSize) FlagCacheLine<64> {
 /// Type alias for the configured flag cache line
 using FlagStorage = FlagCacheLine<kFlagBits>;
 
-static_assert(sizeof(FlagStorage) == kLamportCacheLineSize,
+static_assert(sizeof(FlagStorage) == kCXLCacheLineSize,
               "FlagStorage must be exactly one cache line");
 
 // ============================================================================
@@ -304,46 +306,6 @@ class LamportFastLatch {
    * @param num_hosts Number of hosts in the system
    *
    */
-
-  // void init(size_t num_latches, size_t num_hosts) {
-  //   num_latches_ = num_latches;
-  //   num_hosts_ = num_hosts;
-  //   num_flag_cachelines_ = (num_latches_ + kFlagsPerCacheLine - 1) / kFlagsPerCacheLine;
-
-  //   CHECK_LE(num_hosts_, kMaxHosts) << "Number of hosts exceeds maximum";
-
-  //   // Allocate x_array_ in CXL memory
-  //   void* x_mem = star::cxl_memory.cxlalloc_malloc_wrapper(
-  //       sizeof(CacheLineAlignedInt64) * num_latches_, star::CXLMemory::MISC_ALLOCATION);
-  //   x_array_ = static_cast<CacheLineAlignedInt64*>(x_mem);
-
-  //   // Allocate y_array_ in CXL memory
-  //   void* y_mem = star::cxl_memory.cxlalloc_malloc_wrapper(
-  //       sizeof(CacheLineAlignedInt64) * num_latches_, star::CXLMemory::MISC_ALLOCATION);
-  //   y_array_ = static_cast<CacheLineAlignedInt64*>(y_mem);
-
-  //   // Allocate flags_ in CXL memory
-  //   // Layout: [host0_cl0][host1_cl0]...[hostN_cl0][host0_cl1][host1_cl1]...
-  //   void* flag_mem = star::cxl_memory.cxlalloc_malloc_wrapper(
-  //       sizeof(FlagStorage) * num_flag_cachelines_ * kMaxHosts, star::CXLMemory::MISC_ALLOCATION);
-  //   flags_ = static_cast<FlagStorage*>(flag_mem);
-
-  //   // Initialize all arrays (only one host should do this)
-  //   for (size_t i = 0; i < num_latches_; i++) {
-  //     new (&x_array_[i]) CacheLineAlignedInt64();
-  //     new (&y_array_[i]) CacheLineAlignedInt64();
-  //   }
-  //   for (size_t i = 0; i < num_flag_cachelines_ * kMaxHosts; i++) {
-  //     new (&flags_[i]) FlagStorage();
-  //   }
-
-  //   LOG(INFO) << "LamportFastLatch initialized: num_latches=" << num_latches_
-  //             << ", num_hosts=" << num_hosts_
-  //             << ", flag_bits=" << kFlagBits
-  //             << ", flags_per_cacheline=" << kFlagsPerCacheLine
-  //             << ", num_flag_cachelines=" << num_flag_cachelines_
-  //             << ", total_flag_size=" << sizeof(FlagStorage) * num_flag_cachelines_ * kMaxHosts;
-  // }
 
   void init(size_t num_latches, size_t num_hosts) {
     num_latches_ = num_latches;
@@ -418,10 +380,8 @@ class LamportFastLatch {
     }
 
     // Step 2: LamportFast algorithm
-    // flag[i] = 1 is done above, flush to make visible
-    // true -> false: We can delay this flush until before we check y.
-    // If y == -1, then the flush must be visible to other hosts before they store to y and check the flag.
-    // If y != -1, then we will clear the flag and retry, so the flush is not strictly needed in that case.
+    // Batch the flag and x writebacks. The y invalidation below executes an
+    // mfence, completing both CLWBs before y is inspected.
     cxl_flush_after_write(&my_flags, false);
 
     // x = i
@@ -432,6 +392,9 @@ class LamportFastLatch {
     cxl_invalidate_before_read(&y);
     if (y.value.load(std::memory_order_relaxed) != -1) {
       my_flags.clear(flag_idx);
+      // A delayed clear can only leave this host looking interested, which
+      // makes competitors wait or retry. The retry path fences on its next
+      // invalidation; a non-retry return needs no immediate completion.
       cxl_flush_after_write(&my_flags, false);
 
       if (!retry) {
@@ -446,12 +409,14 @@ class LamportFastLatch {
 
     // y = i
     y.value.store(host_id, std::memory_order_relaxed);
+    // The x invalidation below completes this CLWB before x is inspected.
     cxl_flush_after_write(&y, false);
 
     // if x != i: ...
     cxl_invalidate_before_read(&x);
     if (x.value.load(std::memory_order_relaxed) != static_cast<int64_t>(host_id)) {
       my_flags.clear(flag_idx);
+      // The following y invalidation or flag-scan mfence completes this clear.
       cxl_flush_after_write(&my_flags, false);
 
       if (!retry) {
@@ -521,6 +486,9 @@ class LamportFastLatch {
     CacheLineAlignedInt64 &y = y_array_[latch_idx];
     FlagStorage &my_flags = flags_[flag_cl_idx * kMaxHosts + host_id];
 
+    // The protected state must already be published before unlock(). These
+    // clears need no completion fence: stale y or flag state can only add
+    // waiting or retries after the owner has left the critical section.
     // y = -1
     y.value.store(-1, std::memory_order_relaxed);
     cxl_flush_after_write(&y, false);

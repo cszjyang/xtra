@@ -21,6 +21,7 @@
 #include <cassert>
 #include <cstdint>
 
+#include "common/CXLCacheOps.h"
 #include "common/CXLMemory.h"
 #include "common/LamportFastLatch.h"
 #include "common/Version.h"
@@ -79,18 +80,17 @@ inline uint32_t GetHostIdFromThreadId(uint32_t thread_id) {
  *
  * Bit layout:
  * [63 ··················· 12][11 ····· 6][5 ······ 0]
- *     Version Counter       Writer ID   Reader/Ref Count
+ *     Version Counter       Writer ID   Nested Lock Count
  *
- * - Bits [0-5]:   Reader/additional-acquisition count (0-63, dual purpose):
- *                 * If writer_id == 0: active protected iterators
- *                 * If writer_id != 0: additional same-owner acquisition state
+ * - Bits [0-5]:   Additional same-owner acquisition count (0-63)
  * - Bits [6-11]:  Writer ID (0 = no writer, 1-63 = thread ID holding write lock)
  * - Bits [12-63]: Version counter (monotonically increasing, incremented on write unlock)
  *
  * A first write acquisition stores the writer ID with a zero low-bit count.
- * A same-owner hash collision may add acquisition state in the low bits. An
- * unlock consumes nonzero acquisition state before the final unlock clears the
- * writer ID and advances the version.
+ * Nested infrastructure operations, including B+Tree updates, count balanced
+ * same-owner acquisitions in the low bits. Transaction write-set collisions
+ * reuse one ownership without changing this count because the complete write
+ * set becomes visible before that ownership is released.
  *
  * Cache Line Alignment (when ENABLE_LAMPORT_FAST):
  * When running on non-cache-coherent CXL memory, each CoordSlot is padded
@@ -98,12 +98,12 @@ inline uint32_t GetHostIdFromThreadId(uint32_t thread_id) {
  */
 struct
 #if ENABLE_LAMPORT_FAST
-    alignas(kLamportCacheLineSize)
+    alignas(kCXLCacheLineSize)
 #endif
         CoordSlot {
   // Bit offsets and masks (all masks are unshifted, representing field width)
-  static constexpr uint64_t kReaderCountOffset = 0;
-  static constexpr uint64_t kReaderCountMask = 0x3F;  // 6 bits: 0-63 readers
+  static constexpr uint64_t kNestedLockCountOffset = 0;
+  static constexpr uint64_t kNestedLockCountMask = 0x3F;  // 6 bits: 0-63 nested acquisitions
   static constexpr uint64_t kWriterIdOffset = 6;
   static constexpr uint64_t kWriterIdMask = 0x3F;  // 6 bits: 0-63 thread IDs
   static constexpr uint64_t kVersionOffset = 12;
@@ -114,12 +114,12 @@ struct
 
 #if ENABLE_LAMPORT_FAST
   // Padding to ensure each CoordSlot occupies a full cache line
-  char padding_[kLamportCacheLineSize - sizeof(std::atomic<uint64_t>)];
+  char padding_[kCXLCacheLineSize - sizeof(std::atomic<uint64_t>)];
 #endif
 
   // Extract fields from word
-  static inline uint64_t getReaderCount(uint64_t w) {
-    return (w >> kReaderCountOffset) & kReaderCountMask;
+  static inline uint64_t getNestedLockCount(uint64_t w) {
+    return (w >> kNestedLockCountOffset) & kNestedLockCountMask;
   }
 
   static inline uint64_t getWriterId(uint64_t w) {
@@ -131,10 +131,11 @@ struct
   }
 
   // Construct a new word from individual fields
-  static inline uint64_t makeWord(uint64_t version, uint64_t writerId, uint64_t readerCount) {
+  static inline uint64_t makeWord(uint64_t version, uint64_t writerId,
+                                  uint64_t nestedLockCount) {
     return ((version & kVersionMask) << kVersionOffset) |
            ((writerId & kWriterIdMask) << kWriterIdOffset) |
-           ((readerCount & kReaderCountMask) << kReaderCountOffset);
+           ((nestedLockCount & kNestedLockCountMask) << kNestedLockCountOffset);
   }
 
   // Check if write-locked
@@ -149,14 +150,14 @@ struct
 };
 
 #if ENABLE_LAMPORT_FAST
-static_assert(sizeof(CoordSlot) == kLamportCacheLineSize,
+static_assert(sizeof(CoordSlot) == kCXLCacheLineSize,
               "CoordSlot must be exactly one cache line when ENABLE_LAMPORT_FAST");
-static_assert(alignof(CoordSlot) == kLamportCacheLineSize,
+static_assert(alignof(CoordSlot) == kCXLCacheLineSize,
               "CoordSlot must be cache-line aligned when ENABLE_LAMPORT_FAST");
 #endif  // ENABLE_LAMPORT_FAST
 
 // Number of CoordSlots per cache line (used for LamportFast latch indexing)
-static constexpr size_t kCoordSlotsPerCacheLine = kLamportCacheLineSize / sizeof(CoordSlot);
+static constexpr size_t kCoordSlotsPerCacheLine = kCXLCacheLineSize / sizeof(CoordSlot);
 
 /**
  * Convert a Coordination Directory slot index to its LamportFast latch index.
@@ -180,7 +181,7 @@ inline size_t slotIndexToLatchIndex(size_t slot_index) {
  * A Coordination Directory version change discards the old evidence. The next
  * access sanitizes its target range before publishing new evidence.
  */
-struct ShadowSlot {
+struct alignas(kCXLCacheLineSize) ShadowSlot {
   // Maximum number of tracked ranges per shadow slot.
   static constexpr int kMaxTrackingEntries = 7;
 
@@ -198,8 +199,6 @@ struct ShadowSlot {
   static constexpr uint64_t kFreqShift = 60;
   static constexpr uint64_t kFreqMask = 0xFull;  // 4 bits for frequency (0-15)
   static constexpr uint64_t kMaxFreq = 8;
-  static constexpr size_t kCacheLineSize = 64;
-
   // meta_word layout (matches CoordSlot version layout)
   // [63 .......... 12][11 ... 6][5 .... 1][0]
   //     Version (52)      Unused   EntryCnt  Writer
@@ -234,7 +233,8 @@ struct ShadowSlot {
   // Pack address, size, and frequency into a single 64-bit value
   static inline uint64_t pack_entry(void *addr, size_t size_bytes, uint64_t freq = 0) {
     uint64_t addr_bits = reinterpret_cast<uintptr_t>(addr) & kAddressMask;
-    uint64_t size_cachelines = (size_bytes + kCacheLineSize - 1) / kCacheLineSize;
+    uint64_t size_cachelines =
+        (size_bytes + kCXLCacheLineSize - 1) / kCXLCacheLineSize;
     DCHECK(size_cachelines <= kSizeMask);
 
     return addr_bits | (size_cachelines << kSizeShift) | (freq << kFreqShift);
@@ -248,40 +248,33 @@ struct ShadowSlot {
   // Extract size in bytes from packed entry
   static inline size_t unpack_size(uint64_t packed) {
     uint64_t size_cachelines = (packed >> kSizeShift) & kSizeMask;
-    return size_cachelines * kCacheLineSize;
+    return size_cachelines * kCXLCacheLineSize;
   }
 
-  // Sanitize a range by evicting its local CPU cache lines before an NHCC read.
-  static inline void sanitize_range(void *addr, size_t size) {
-    if (addr == nullptr || size == 0)
+  std::atomic<uint64_t> meta_word{0};  // version + entry_count + writer bit
+  std::atomic<uint64_t> tracking_entries[kMaxTrackingEntries];
+
+  static inline void try_increment_frequency(std::atomic<uint64_t> &entry,
+                                             uint64_t observed) {
+    if ((observed >> kFreqShift) >= kMaxFreq) {
       return;
-
-    char *start = static_cast<char *>(addr);
-    char *end = start + size;
-
-    // Align to cache line boundaries (64 bytes on x86)
-    char *aligned_start = reinterpret_cast<char *>(
-        reinterpret_cast<uintptr_t>(start) & ~(kCacheLineSize - 1));
-
-    // Flush each cache line (clflushopt) then fence once
-    for (char *p = aligned_start; p < end; p += kCacheLineSize) {
-      _mm_clflushopt(p);
     }
-    _mm_sfence();
-  }
 
-  std::atomic<uint64_t> meta_word{0};        // version + entry_count + writer bit
-  uint64_t tracking_entries[kMaxTrackingEntries];  // Packed: freq (4) | size (12) | address (48)
+    uint64_t updated = observed + (1ull << kFreqShift);
+    entry.compare_exchange_strong(observed, updated, std::memory_order_relaxed,
+                                  std::memory_order_relaxed);
+  }
 
   // Check for positive tracking evidence. Callers validate the shadow version.
   // A hit also updates the approximate replacement-frequency counter.
   bool is_address_tracked(void *addr, uint32_t entry_count) {
     uint64_t addr_bits = reinterpret_cast<uintptr_t>(addr) & kAddressMask;
     for (int i = 0; i < entry_count; i++) {
-      if ((tracking_entries[i] & kAddressMask) == addr_bits) {
-        if ((tracking_entries[i] >> kFreqShift) < kMaxFreq) {
-          tracking_entries[i] += (1ull << kFreqShift);  // Increment frequency
-        }
+      uint64_t entry = tracking_entries[i].load(std::memory_order_relaxed);
+      if ((entry & kAddressMask) == addr_bits) {
+        // Frequency is approximate replacement metadata. A concurrent update
+        // may be dropped, but must never overwrite a replaced tracking entry.
+        try_increment_frequency(tracking_entries[i], entry);
         return true;
       }
     }
@@ -300,15 +293,14 @@ struct ShadowSlot {
       inc_count = false;
 
       for (int i = 0; i < kMaxTrackingEntries; i++) {
-        if ((tracking_entries[i] & kAddressMask) == addr_bits) {
+        uint64_t entry = tracking_entries[i].load(std::memory_order_relaxed);
+        if ((entry & kAddressMask) == addr_bits) {
           // Already tracked - increment frequency and return
-          if ((tracking_entries[i] >> kFreqShift) < kMaxFreq) {
-            tracking_entries[i] += (1ull << kFreqShift);  // Increment frequency
-          }
+          try_increment_frequency(tracking_entries[i], entry);
           return false;
         }
 
-        uint64_t freq = tracking_entries[i] >> kFreqShift;
+        uint64_t freq = entry >> kFreqShift;
         if (freq < min_freq) {
           min_freq = freq;
           entry_idx = i;
@@ -319,16 +311,28 @@ struct ShadowSlot {
       // This implements frequency aging to prevent stale high-frequency entries
       for (int i = 0; i < kMaxTrackingEntries; i++) {
         if (i != entry_idx) {
-          tracking_entries[i] -= (min_freq << kFreqShift);
+          uint64_t entry = tracking_entries[i].load(std::memory_order_relaxed);
+          tracking_entries[i].store(entry - (min_freq << kFreqShift),
+                                    std::memory_order_relaxed);
         }
       }
     }
 
     // Replace the minimum frequency entry with new entry (freq = 0)
-    tracking_entries[entry_idx] = pack_entry(addr, size, 0);
+    tracking_entries[entry_idx].store(pack_entry(addr, size, 0),
+                                      std::memory_order_relaxed);
     return inc_count;
   }
 };
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "ShadowSlot entries require lock-free 64-bit atomics");
+static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t),
+              "ShadowSlot atomics must remain one 64-bit word");
+static_assert(sizeof(ShadowSlot) == kCXLCacheLineSize,
+              "ShadowSlot must remain exactly one cache line");
+static_assert(alignof(ShadowSlot) == kCXLCacheLineSize,
+              "ShadowSlot must be cache-line aligned");
 
 /**
  * ShadowDir: Process-local cache-coherence evidence
@@ -413,7 +417,7 @@ class ShadowDir {
         }
         tracking_reset = true;
 
-        ShadowSlot::sanitize_range(node_addr, size);
+        cxl_invalidate_range_before_read(node_addr, size);
         shadow_slot.add_tracking_entry_unsafe(node_addr, size, 0);
 
         shadow_slot.meta_word.store(
@@ -439,7 +443,7 @@ class ShadowDir {
         continue;
       }
 
-      ShadowSlot::sanitize_range(node_addr, size);
+      cxl_invalidate_range_before_read(node_addr, size);
       if (shadow_slot.add_tracking_entry_unsafe(node_addr, size, entry_count)) {
         entry_count++;
       }
@@ -554,15 +558,11 @@ class CoordDir {
   }
 
   inline CoordSlot *get_slot(void *node_addr, uint64_t &version) {
-    // Get the absolute offset within CXL memory region
     uint64_t offset;
     bool success = cxlalloc_pointer_to_offset(node_addr, &offset);
+    CHECK(success) << "Coordination Directory objects must reside in CXL shared memory";
 
-    // This should always succeed for CXL-allocated nodes
-    // Use pointer value as fallback (though this indicates a bug)
-    uint64_t hash_input = success ? offset : reinterpret_cast<uintptr_t>(node_addr);
-
-    uint64_t hash = hash_core(hash_input);
+    uint64_t hash = hash_core(offset);
     size_t index = hash % capacity_;
     CoordSlot *slot = &slots_.get()[index];
 
@@ -614,7 +614,7 @@ class CoordDir {
     uint64_t version;
     CoordSlot *slot = get_slot(node_addr, version);
 
-    if (CoordSlot::isLocked(version) && CoordSlot::getWriterId(version) != CoordDirThreadId) {
+    if (CoordSlot::isLockedByAnother(version)) {
       COORD_DIR_DEBUG_LOG("readVersionOrRestart RESTART: node=" << node_addr
                                                         << ", version=" << CoordSlot::getVersion(version)
                                                         << ", writerId=" << CoordSlot::getWriterId(version)
@@ -668,17 +668,26 @@ class CoordDir {
    * @param version Version snapshot (input/output)
    * @param needRestart Output flag, set to true if validation fails or lock unavailable
    * @param size Size of memory region for coherence tracking
+   * @param count_nested_acquisition Whether a same-owner acquisition increments the nested count
+   * @param owns_writer Optional output, true only when this call installs writer ownership
    */
-  inline void upgradeToWriteLockOrRestart(void *node_addr, uint64_t &version, bool &needRestart, size_t size) {
+  inline void upgradeToWriteLockOrRestart(void *node_addr, uint64_t &version,
+                                          bool &needRestart, size_t size,
+                                          bool count_nested_acquisition = true,
+                                          bool *owns_writer = nullptr) {
+    if (owns_writer != nullptr) {
+      *owns_writer = false;
+    }
     uint64_t currentVersion;
     CoordSlot *slot = get_slot(node_addr, currentVersion);
     size_t slot_index = get_slot_index(slot);
     size_t latch_idx = slotIndexToLatchIndex(slot_index);
 
     // First, check version validity without latch (read-only, safe)
+    DCHECK(CoordSlot::isLocked(currentVersion) ||
+           CoordSlot::getNestedLockCount(currentVersion) == 0);
     if ((version != INVALID_VERSION && !isValid(version, currentVersion)) ||
-        (CoordSlot::getReaderCount(currentVersion) > 0) ||
-        (CoordSlot::isLockedByAnother(currentVersion))) {
+        CoordSlot::isLockedByAnother(currentVersion)) {
       COORD_DIR_DEBUG_LOG("upgradeToWriteLockOrRestart RESTART (validation failed): node=" << node_addr
                                                                                       << ", startVersion=" << CoordSlot::getVersion(version)
                                                                                       << ", currentVersion=" << CoordSlot::getVersion(currentVersion)
@@ -700,22 +709,29 @@ class CoordDir {
     cxl_invalidate_before_read(slot);
     currentVersion = slot->word.load(std::memory_order_relaxed);
 
-    // Re-validate after acquiring latch
-    // Check if already locked by another thread
-    // Check for readers
+    // Re-validate after acquiring the latch.
+    DCHECK(CoordSlot::isLocked(currentVersion) ||
+           CoordSlot::getNestedLockCount(currentVersion) == 0);
     if ((version != INVALID_VERSION && !isValid(version, currentVersion)) ||
-        (CoordSlot::getReaderCount(currentVersion) > 0) ||
-        (CoordSlot::isLockedByAnother(currentVersion))) {
+        CoordSlot::isLockedByAnother(currentVersion)) {
       lamport_latch_.unlock(latch_idx);
       needRestart = true;
       return;
     }
 
-    // Case 1: Already locked by this thread (hash collision)
-    // This is safe without latch because only this thread can modify its own lock
+    // Infrastructure locks count same-owner nesting. Transaction write-set
+    // collisions reuse the existing ownership and release it only once.
     if (CoordSlot::getWriterId(currentVersion) == CoordDirThreadId) {
-      version = currentVersion + 1;
-      slot->word.store(version, std::memory_order_relaxed);
+      if (count_nested_acquisition) {
+        uint64_t nested_count = CoordSlot::getNestedLockCount(currentVersion);
+        CHECK_LT(nested_count, CoordSlot::kNestedLockCountMask)
+            << "CoordSlot nested lock count overflow";
+        version = CoordSlot::makeWord(CoordSlot::getVersion(currentVersion),
+                                      CoordDirThreadId, nested_count + 1);
+        slot->word.store(version, std::memory_order_relaxed);
+      } else {
+        version = currentVersion;
+      }
       lamport_latch_.unlock(latch_idx);
       return;
     }
@@ -723,8 +739,13 @@ class CoordDir {
     // Acquire the write lock
     uint64_t newVersion = CoordSlot::makeWord(CoordSlot::getVersion(currentVersion), CoordDirThreadId, 0);
     slot->word.store(newVersion, std::memory_order_relaxed);
-    // true -> false: if others get the latch but see the old version (locked), they will retry, so we don't need to flush immediately. We can batch the flush with the next write to reduce overhead.
-    cxl_flush_after_write(slot, false);
+    if (owns_writer != nullptr) {
+      *owns_writer = true;
+    }
+    // Publish first ownership before releasing the Lamport latch. Otherwise a
+    // later owner could acquire the latch while still observing the prior
+    // unlocked CoordSlot.
+    cxl_flush_after_write(slot, true);
 
     // Release the latch after publishing the CoordSlot update.
     lamport_latch_.unlock(latch_idx);
@@ -740,14 +761,21 @@ class CoordDir {
 #else  // !ENABLE_LAMPORT_FAST
 
   /** Acquire CoordSlot writer ownership with CAS in HCC mode. */
-  inline void upgradeToWriteLockOrRestart(void *node_addr, uint64_t &version, bool &needRestart, size_t size) {
+  inline void upgradeToWriteLockOrRestart(void *node_addr, uint64_t &version,
+                                          bool &needRestart, size_t size,
+                                          bool count_nested_acquisition = true,
+                                          bool *owns_writer = nullptr) {
+    if (owns_writer != nullptr) {
+      *owns_writer = false;
+    }
     uint64_t currentVersion;
     CoordSlot *slot = get_slot(node_addr, currentVersion);
 
     while (true) {
+      DCHECK(CoordSlot::isLocked(currentVersion) ||
+             CoordSlot::getNestedLockCount(currentVersion) == 0);
       if ((version != INVALID_VERSION && !isValid(version, currentVersion)) ||
-          (CoordSlot::getReaderCount(currentVersion) > 0) ||
-          (CoordSlot::isLockedByAnother(currentVersion))) {
+          CoordSlot::isLockedByAnother(currentVersion)) {
         COORD_DIR_DEBUG_LOG("upgradeToWriteLockOrRestart RESTART (validation failed): node=" << node_addr
                                                                                         << ", startVersion=" << CoordSlot::getVersion(version)
                                                                                         << ", currentVersion=" << CoordSlot::getVersion(currentVersion)
@@ -756,10 +784,19 @@ class CoordDir {
         return;
       }
 
-      // Case 1: Already locked by this thread (hash collision)
+      // Infrastructure locks count same-owner nesting. Transaction write-set
+      // collisions reuse the existing ownership and release it only once.
       if (CoordSlot::getWriterId(currentVersion) == CoordDirThreadId) {
-        version = currentVersion + 1;
-        slot->word.store(version, std::memory_order_relaxed);
+        if (count_nested_acquisition) {
+          uint64_t nested_count = CoordSlot::getNestedLockCount(currentVersion);
+          CHECK_LT(nested_count, CoordSlot::kNestedLockCountMask)
+              << "CoordSlot nested lock count overflow";
+          version = CoordSlot::makeWord(CoordSlot::getVersion(currentVersion),
+                                        CoordDirThreadId, nested_count + 1);
+          slot->word.store(version, std::memory_order_relaxed);
+        } else {
+          version = currentVersion;
+        }
         return;
       }
 
@@ -769,6 +806,9 @@ class CoordDir {
                                              std::memory_order_acquire,
                                              std::memory_order_relaxed)) {
         version = newVersion;
+        if (owns_writer != nullptr) {
+          *owns_writer = true;
+        }
 
         // Automatically check cache coherence and register access after acquiring write lock
         if (size > 0) {
@@ -785,18 +825,46 @@ class CoordDir {
 #endif  // ENABLE_LAMPORT_FAST
 
   /**
+   * Acquire transaction writer ownership without counting same-owner
+   * write-set collisions. Returns true only for the acquisition responsible
+   * for releasing the slot at the end of the transaction.
+   */
+  inline bool txnUpgradeToWriteLockOrRestart(void *node_addr, uint64_t &version,
+                                             bool &needRestart, size_t size) {
+    bool owns_writer = false;
+    upgradeToWriteLockOrRestart(node_addr, version, needRestart, size,
+                                false, &owns_writer);
+    return owns_writer;
+  }
+
+  /**
    * Release one writer acquisition and return the resulting slot snapshot.
    *
    * A nonzero additional-acquisition count is consumed first. The final
    * release clears writer ownership, advances the coordination version, and
-   * advances this process's shadow version for the slot.
+   * advances this process's shadow version for the slot. When requested, the
+   * protected NHCC range is written back before either release operation.
    */
-  inline void writeUnlockAndGetVersion(void *node_addr, uint64_t &version) {
-    CoordSlot *slot = get_slot(node_addr, version);
+  inline void writeUnlockAndGetVersion(void *node_addr, uint64_t &version,
+                                       size_t writeback_size = 0) {
+    if (writeback_size > 0) {
+      cxl_writeback_range_no_fence(node_addr, writeback_size);
+#if !ENABLE_LAMPORT_FAST
+      // In HCC mode get_slot() does not execute a cache-maintenance fence.
+      // The index node is still in NHCC memory, so complete its writeback
+      // before publishing a coherent Coordination Directory update.
+      _mm_sfence();
+#endif
+    }
 
-    if (CoordSlot::getReaderCount(version) > 0) {
+    CoordSlot *slot = get_slot(node_addr, version);
+    DCHECK_EQ(CoordSlot::getWriterId(version), CoordDirThreadId);
+
+    uint64_t nested_count = CoordSlot::getNestedLockCount(version);
+    if (nested_count > 0) {
       // Consume one additional same-owner acquisition.
-      version--;
+      version = CoordSlot::makeWord(CoordSlot::getVersion(version),
+                                    CoordDirThreadId, nested_count - 1);
       slot->word.store(version, std::memory_order_relaxed);
     } else {
       // The final release publishes data modifications before clearing ownership.
@@ -805,6 +873,8 @@ class CoordDir {
       size_t slot_index = get_slot_index(slot);
       shadow_dir->advance_shadow_version(slot_index, version);
       slot->word.store(version, std::memory_order_release);
+      // Protected bytes must be published before this release. Delayed slot
+      // visibility preserves the older locked state and only causes retries.
       cxl_flush_after_write(slot, false);
     }
   }
@@ -823,15 +893,20 @@ class CoordDir {
   inline void writeUnlockAbort(void *node_addr) {
     uint64_t version;
     CoordSlot *slot = get_slot(node_addr, version);
+    DCHECK_EQ(CoordSlot::getWriterId(version), CoordDirThreadId);
 
-    if (CoordSlot::getReaderCount(version) > 0) {
+    uint64_t nested_count = CoordSlot::getNestedLockCount(version);
+    if (nested_count > 0) {
       // Consume one additional same-owner acquisition.
-      version--;
+      version = CoordSlot::makeWord(CoordSlot::getVersion(version),
+                                    CoordDirThreadId, nested_count - 1);
       slot->word.store(version, std::memory_order_relaxed);
     } else {
       // Final abort release preserves the version while clearing ownership.
       version = CoordSlot::makeWord(CoordSlot::getVersion(version), 0, 0);
       slot->word.store(version, std::memory_order_release);
+      // Delayed visibility preserves the older locked state, so competitors
+      // retry until this writeback becomes visible.
       cxl_flush_after_write(slot, false);
     }
   }
@@ -841,7 +916,7 @@ class CoordDir {
    *
    * This function checks that all slots have:
    * - writer_id == 0 (no write lock held)
-   * - reader_count == 0 (no protected iterators or additional acquisitions)
+   * - nested_lock_count == 0 (no additional acquisitions)
    *
    * It is called after CXL memory initialization to verify a clean state.
    *
@@ -854,14 +929,13 @@ class CoordDir {
     for (size_t i = 0; i < capacity_; i++) {
       uint64_t word = raw_slots[i].word.load(std::memory_order_relaxed);
       uint64_t writer_id = CoordSlot::getWriterId(word);
-      uint64_t reader_count = CoordSlot::getReaderCount(word);
+      uint64_t nested_lock_count = CoordSlot::getNestedLockCount(word);
 
-      // A slot is active if it has writer ownership or protected iterators.
-      if (writer_id != 0 || reader_count != 0) {
+      if (writer_id != 0 || nested_lock_count != 0) {
         locked_count++;
         LOG(ERROR) << "Coordination Directory slot " << i << " is not released: "
                    << "writer_id=" << writer_id
-                   << ", reader_count=" << reader_count
+                   << ", nested_lock_count=" << nested_lock_count
                    << ", version=" << CoordSlot::getVersion(word);
       }
     }
@@ -875,53 +949,6 @@ class CoordDir {
                 << " entries are released.";
       return true;
     }
-  }
-
-  // ============================================================================
-  // Iterator Support Operations
-  // ============================================================================
-
-  /**
-   * Iterator support: Enter with reader count increment
-   *
-   * Atomically increments the reader count if not write-locked.
-   */
-  inline void iteratorEnter(void *node_addr, bool &needRestart) {
-    uint64_t version;
-    CoordSlot *slot = get_slot(node_addr, version);
-
-    while (true) {
-      if (CoordSlot::isLocked(version)) {
-        COORD_DIR_DEBUG_LOG("iteratorEnter RESTART: node=" << node_addr << " locked"
-                                                      << ", version=" << CoordSlot::getVersion(version)
-                                                      << ", writerId=" << CoordSlot::getWriterId(version));
-        needRestart = true;
-        _mm_pause();
-        return;
-      }
-
-      // Atomically check-and-increment to avoid race condition
-      // between isLocked check and increment
-      if (slot->word.compare_exchange_weak(version, version + 1,
-                                           std::memory_order_acquire,
-                                           std::memory_order_relaxed)) {
-        cxl_flush_after_write(slot);
-        return;
-      }
-      // CAS failed, version is updated with current value, retry
-      // Need to invalidate before next read
-      cxl_invalidate_before_read(slot);
-    }
-  }
-
-  /**
-   * Iterator support: Leave by decrementing reader count
-   */
-  inline void iteratorLeave(void *node_addr) {
-    uint64_t version;
-    CoordSlot *slot = get_slot(node_addr, version);
-    slot->word.fetch_sub(1, std::memory_order_relaxed);
-    cxl_flush_after_write(slot);
   }
 
  private:

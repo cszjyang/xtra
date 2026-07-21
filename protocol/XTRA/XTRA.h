@@ -123,20 +123,7 @@ class XTRA {
       }
     }
 
-    // TODO: Fix insert commit ordering bug.
-    // Current flow validates read/leaf versions before insert placeholders are reserved,
-    // which can miss rw-dependencies with concurrent scan/predicate transactions.
-    // Refactor into reserve-before-validate and publish-after-validate:
-    //   lock writes -> reserve inserts(invalid placeholders) -> validate -> publish(valid=true).
-    if (!apply_inserts(txn)) {
-      abort(txn, messages);
-      return false;
-    }
-
-    // sync_messages(txn);
-
-    // commit deletes (driven by scanSet)
-    apply_scan_deletes(txn);
+    publish_inserts(txn);
 
     {
       ScopedTimer t([&, this](uint64_t us) { txn.record_commit_write_back_time(us); });
@@ -155,6 +142,8 @@ class XTRA {
   }
 
   void write_and_replicate(TransactionType &txn, uint64_t commit_tid) {
+    bool needs_remote_fence = false;
+
     auto &readSet = txn.readSet;
     for (auto i = 0u; i < readSet.size(); i++) {
       if (readSet[i].get_write_lock_bit()) {
@@ -169,8 +158,8 @@ class XTRA {
           auto value_size = table->value_size();
           char *cxl_row = writeKey.get_cached_cxl_row();
           DCHECK(cxl_row != nullptr);
-          uint64_t version = CoordSlot::getVersion(writeKey.get_meta_word());
-          xtra_global_helper->remote_update(cxl_row, value, value_size, version + 1);
+          xtra_global_helper->remote_update(cxl_row, value, value_size);
+          needs_remote_fence = true;
         } else {
           DCHECK(partitioner.has_master_partition(partitionId));
           auto table = db.find_table(tableId, partitionId);
@@ -189,11 +178,12 @@ class XTRA {
       auto &scanKey = scanSet[i];
       auto tableId = scanKey.get_table_id();
       auto partitionId = scanKey.get_partition_id();
+      auto requestType = scanKey.get_request_type();
       std::vector<ITable::row_entity> &scan_results =
           *reinterpret_cast<std::vector<ITable::row_entity> *>(scanKey.get_scan_res_vec());
 
-      // write
-      if (scanKey.get_request_type() == XTRAScanKey::SCAN_FOR_UPDATE) {
+      // Apply scan writes and deletes.
+      if (requestType == XTRAScanKey::SCAN_FOR_UPDATE) {
         auto table = db.find_table(tableId, partitionId);
         if (xtra_global_helper->is_table_in_cxl(tableId)) {
           for (auto i = 0u; i < scan_results.size(); i++) {
@@ -201,6 +191,7 @@ class XTRA {
             XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(cxl_row);
             auto value_size = table->value_size();
             xtra_global_helper->remote_update(cxl_row, smeta->data, value_size);
+            needs_remote_fence = true;
           }
         } else {
           DCHECK(partitioner.has_master_partition(partitionId));
@@ -214,7 +205,40 @@ class XTRA {
             xtra_global_helper->update(row, value, value_size);
           }
         }
+      } else if (requestType == XTRAScanKey::SCAN_FOR_DELETE) {
+        DCHECK(scanKey.get_processed() == true);
+        DCHECK(scan_results.size() > 0);
+
+        if (xtra_global_helper->is_table_in_cxl(tableId)) {
+          for (auto &row : scan_results) {
+            auto key = reinterpret_cast<const void *>(row.key);
+            auto cxl_row = reinterpret_cast<char *>(row.meta);
+            DCHECK(cxl_row != nullptr);
+
+            xtra_global_helper->remote_set_tuple_valid(cxl_row, false);
+            needs_remote_fence = true;
+            bool success = xtra_global_helper->remove_cxl_row(
+                tableId, partitionId, key, cxl_row);
+            DCHECK(success == true);
+          }
+        } else {
+          DCHECK(partitioner.has_master_partition(partitionId));
+          auto table = db.find_table(tableId, partitionId);
+
+          for (auto &row : scan_results) {
+            auto key = reinterpret_cast<const void *>(row.key);
+            MetaDataType *meta = row.meta;
+            DCHECK(meta != nullptr);
+            xtra_global_helper->modify_tuple_valid_bit(meta, false);
+            bool success = table->remove(key);
+            DCHECK(success == true);
+          }
+        }
       }
+    }
+
+    if (needs_remote_fence) {
+      xtra_global_helper->finish_remote_updates();
     }
   }
 
@@ -259,7 +283,7 @@ class XTRA {
                                           value, value_size);
     }
 
-    // TODO: write log records for scan_for_update
+    // Keep scan-for-update logging behavior aligned with the Tigon baseline.
 
     // Redo logging for inserts (log_type = 1)
     auto &insertSet = txn.insertSet;
@@ -363,7 +387,7 @@ class XTRA {
       logger->write(log_record.c_str(), log_record.size(), false, txn.startTime);
     }
 
-    // TODO: write log records for scan_for_update
+    // Keep scan-for-update logging behavior aligned with the Tigon baseline.
 
     // Redo logging for inserts
     auto &insertSet = txn.insertSet;
@@ -457,7 +481,6 @@ class XTRA {
 
       auto tableId = readKey.get_table_id();
       auto partitionId = readKey.get_partition_id();
-      auto table = db.find_table(tableId, partitionId);
 
       uint64_t new_version = INVALID_VERSION;
       if (inc_version) {
@@ -468,9 +491,10 @@ class XTRA {
         char *cxl_row = readKey.get_cached_cxl_row();
         DCHECK(cxl_row != nullptr);
 
-        xtra_global_helper->remote_write_lock_release(cxl_row, table->value_size(), new_version,
+        xtra_global_helper->remote_write_lock_release(cxl_row, new_version,
                                                       tableId, partitionId, readKey.get_key(),
-                                                      readKey.get_value());
+                                                      readKey.get_value(),
+                                                      readKey.get_coord_slot_owner_bit());
       } else {
         DCHECK(partitioner.has_master_partition(partitionId));
         auto cached_row = readKey.get_cached_local_row();
@@ -491,8 +515,6 @@ class XTRA {
 
       // SCAN_FOR_UPDATE/DELETE: Release write locks with version bump
       auto tableId = scanKey.get_table_id();
-      auto partitionId = scanKey.get_partition_id();
-      auto table = db.find_table(tableId, partitionId);
       std::vector<ITable::row_entity> &scan_results =
           *reinterpret_cast<std::vector<ITable::row_entity> *>(scanKey.get_scan_res_vec());
       const bool is_cxl = xtra_global_helper->is_table_in_cxl(tableId);
@@ -510,7 +532,7 @@ class XTRA {
         }
 
         if (is_cxl) {
-          xtra_global_helper->remote_write_lock_release(row, table->value_size(), new_version);
+          xtra_global_helper->remote_write_lock_release(row, new_version);
         } else {
           xtra_global_helper->write_lock_release(reinterpret_cast<MetaDataType *>(row), new_version);
         }
@@ -527,13 +549,6 @@ class XTRA {
       }
     }
   }
-
-  // void sync_messages(TransactionType &txn, bool wait_response = true) {
-  //   flush_outgoing_messages(txn);
-  //   if (wait_response) {
-  //     wait_for_pending_responses(txn);
-  //   }
-  // }
 
  private:
   void rollback_inserts(TransactionType &txn) {
@@ -552,7 +567,7 @@ class XTRA {
       if (xtra_global_helper->is_table_in_cxl(tableId)) {
         auto cxl_row = insertKey.get_cached_cxl_row();
         DCHECK(cxl_row != nullptr);
-        DCHECK(reinterpret_cast<XTRAMetadataShared *>(cxl_row)->get_valid_flag() == false);
+        DCHECK(!reinterpret_cast<XTRAMetadataShared *>(cxl_row)->is_valid());
         bool success = xtra_global_helper->remove_cxl_row(tableId, partitionId, key, cxl_row);
         DCHECK(success == true);
       } else {
@@ -564,9 +579,39 @@ class XTRA {
     }
   }
 
-  bool apply_inserts(TransactionType &txn) {
-    // Insert placeholders first, then mark them valid after all inserts succeed.
+  bool rebase_insert_leaf_version(TransactionType &txn,
+                                  const LeafVersionChange &leaf_version_change,
+                                  bool is_cxl) {
+    if (leaf_version_change.leaf == nullptr) {
+      return true;
+    }
+
+    for (auto &leaf_entry : txn.leafNodeVersions) {
+      if (leaf_entry.leaf_ptr() != leaf_version_change.leaf ||
+          leaf_entry.is_cxl() != is_cxl) {
+        continue;
+      }
+
+      const bool before_matches =
+          is_cxl
+              ? global_coord_dir->isValid(leaf_entry.version,
+                                          leaf_version_change.before)
+              : leaf_entry.version == leaf_version_change.before;
+      if (!before_matches || leaf_version_change.after == INVALID_VERSION) {
+        return false;
+      }
+
+      leaf_entry.version = leaf_version_change.after;
+      return true;
+    }
+
+    return true;
+  }
+
+  bool reserve_inserts(TransactionType &txn) {
     auto &insertSet = txn.insertSet;
+    const bool track_leaf_version_change =
+        context.enable_phantom_detection && !txn.leafNodeVersions.empty();
     for (auto i = 0u; i < insertSet.size(); i++) {
       auto &insertKey = insertSet[i];
       DCHECK(insertKey.get_processed() == false);
@@ -576,21 +621,26 @@ class XTRA {
       const void *key = insertKey.get_key();
       void *value = insertKey.get_value();
       bool insert_success = false;
+      LeafVersionChange leaf_version_change;
+      const bool is_cxl = xtra_global_helper->is_table_in_cxl(table_id);
 
-      if (xtra_global_helper->is_table_in_cxl(table_id)) {
+      if (is_cxl) {
         // Insert into CXL table directly (shared table case)
         // The row is inserted with is_valid = false (placeholder),
         // and will be set valid during commit
         char *inserted_row = nullptr;
         insert_success = xtra_global_helper->insert_cxl_row(
-            table_id, partition_id, key, value, inserted_row);
+            table_id, partition_id, key, value, inserted_row,
+            track_leaf_version_change ? &leaf_version_change : nullptr);
         insertKey.set_cached_cxl_row(inserted_row);
       } else {
         DCHECK(partitioner.has_master_partition(partition_id));
         ITable *table = this->db.find_table(table_id, partition_id);
 
         // Insert with is_valid = false, will be set valid during commit
-        insert_success = table->insert(key, value, true);
+        insert_success = table->insert(
+            key, value, true,
+            track_leaf_version_change ? &leaf_version_change : nullptr);
       }
 
       if (!insert_success) {
@@ -598,8 +648,23 @@ class XTRA {
         return false;
       }
       insertKey.set_processed();
+
+      // Rebase only an exact non-split change to a leaf observed by this
+      // transaction. Splits retry because the new leaf may cover the predicate.
+      if (track_leaf_version_change &&
+          !rebase_insert_leaf_version(txn, leaf_version_change, is_cxl)) {
+        txn.set_abort_reason(AbortReason::LEAF_VALIDATE_FAIL, table_id,
+                             partition_id);
+        txn.abort_read_validation = true;
+        return false;
+      }
     }
 
+    return true;
+  }
+
+  void publish_inserts(TransactionType &txn) {
+    auto &insertSet = txn.insertSet;
     for (auto i = 0u; i < insertSet.size(); i++) {
       auto &insertKey = insertSet[i];
       DCHECK(insertKey.get_processed() == true);
@@ -611,7 +676,7 @@ class XTRA {
       if (xtra_global_helper->is_table_in_cxl(tableId)) {
         char *cxl_row = insertKey.get_cached_cxl_row();
         DCHECK(cxl_row != nullptr);
-        xtra_global_helper->remote_modify_tuple_valid_bit(
+        xtra_global_helper->remote_set_tuple_valid(
             cxl_row, true, true, tableId, partitionId, key, insertKey.get_value());
       } else {
         DCHECK(partitioner.has_master_partition(partitionId));
@@ -620,50 +685,6 @@ class XTRA {
         MetaDataType *meta = table->search_metadata(key);  // cannot use cached row
         DCHECK(meta != nullptr);
         xtra_global_helper->modify_tuple_valid_bit(meta, true);
-      }
-    }
-
-    return true;
-  }
-
-  void apply_scan_deletes(TransactionType &txn) {
-    auto &scanSet = txn.scanSet;
-    for (auto i = 0u; i < scanSet.size(); i++) {
-      auto &scanKey = scanSet[i];
-      DCHECK(scanKey.get_processed() == true);
-
-      if (scanKey.get_request_type() != XTRAScanKey::SCAN_FOR_DELETE) {
-        continue;
-      }
-
-      auto tableId = scanKey.get_table_id();
-      auto partitionId = scanKey.get_partition_id();
-      std::vector<ITable::row_entity> &scan_results =
-          *reinterpret_cast<std::vector<ITable::row_entity> *>(scanKey.get_scan_res_vec());
-      DCHECK(scan_results.size() > 0);
-
-      if (xtra_global_helper->is_table_in_cxl(tableId)) {
-        for (auto i = 0u; i < scan_results.size(); i++) {
-          auto key = reinterpret_cast<const void *>(scan_results[i].key);
-          auto cxl_row = reinterpret_cast<char *>(scan_results[i].meta);
-          DCHECK(cxl_row != nullptr);
-
-          xtra_global_helper->remote_modify_tuple_valid_bit(cxl_row, false);
-          bool success = xtra_global_helper->remove_cxl_row(tableId, partitionId, key, cxl_row);
-          DCHECK(success == true);
-        }
-      } else {
-        DCHECK(partitioner.has_master_partition(partitionId));
-        auto table = db.find_table(tableId, partitionId);
-
-        for (auto i = 0u; i < scan_results.size(); i++) {
-          auto key = reinterpret_cast<const void *>(scan_results[i].key);
-          MetaDataType *meta = scan_results[i].meta;
-          DCHECK(meta != nullptr);
-          xtra_global_helper->modify_tuple_valid_bit(meta, false);
-          bool success = table->remove(key);
-          DCHECK(success == true);
-        }
       }
     }
   }
@@ -688,6 +709,7 @@ class XTRA {
       auto partitionId = readKey.get_partition_id();
       uint64_t expected_meta_word = readKey.get_meta_word();
       bool lock_success = false;
+      bool owns_coord_slot = false;
 
       if (xtra_global_helper->is_table_in_cxl(tableId)) {
         char *cxl_row = readKey.get_cached_cxl_row();
@@ -695,7 +717,8 @@ class XTRA {
 
         // Try to acquire write lock, verify version matches execution phase
         lock_success = xtra_global_helper->remote_try_write_lock(
-            tableId, partitionId, cxl_row, expected_meta_word);
+            tableId, partitionId, cxl_row, expected_meta_word,
+            owns_coord_slot);
       } else {
         DCHECK(partitioner.has_master_partition(partitionId));
         auto cached_row = std::get<0>(readKey.get_cached_local_row());
@@ -714,6 +737,9 @@ class XTRA {
 
       // Mark lock held for validation/release and write-back.
       readKey.set_write_lock_bit();
+      if (owns_coord_slot) {
+        readKey.set_coord_slot_owner_bit();
+      }
     }
 
     // ==================== Phase 1b: Lock ScanSet Tuples ====================
@@ -737,9 +763,11 @@ class XTRA {
 
       for (auto &row : scan_results) {
         DCHECK(row.meta != nullptr);
+        bool owns_coord_slot = false;
         if (is_cxl) {
           lock_success = xtra_global_helper->remote_try_write_lock(
-              tableId, partitionId, reinterpret_cast<char *>(row.meta), row.version);
+              tableId, partitionId, reinterpret_cast<char *>(row.meta), row.version,
+              owns_coord_slot);
         } else {
           lock_success = xtra_global_helper->local_try_write_lock(row.meta, row.version);
         }
@@ -748,14 +776,18 @@ class XTRA {
           txn.abort_lock = true;
           return false;
         }
-        row.locked = true;
+        // Only the first shared-row acquisition for a CoordSlot releases it.
+        // Local rows have independent metadata and always own their locks.
+        row.locked = !is_cxl || owns_coord_slot;
       }
 
       if (context.enable_phantom_detection && scanKey.get_has_next_row()) {
         DCHECK(scanKey.get_next_row_ptr() != nullptr);
+        bool owns_coord_slot = false;
         if (is_cxl) {
           lock_success = xtra_global_helper->remote_try_write_lock(
-              tableId, partitionId, scanKey.get_next_row_ptr(), INVALID_VERSION);
+              tableId, partitionId, scanKey.get_next_row_ptr(), INVALID_VERSION,
+              owns_coord_slot);
         } else {
           lock_success = xtra_global_helper->local_try_write_lock(
               reinterpret_cast<MetaDataType *>(scanKey.get_next_row_ptr()), INVALID_VERSION);
@@ -765,8 +797,19 @@ class XTRA {
           txn.abort_lock = true;
           return false;
         }
-        scanKey.set_next_row_locked();
+        if (!is_cxl || owns_coord_slot) {
+          scanKey.set_next_row_locked();
+        }
       }
+    }
+
+    // Reserve invalid placeholders before OCC validation so concurrent scans
+    // cannot validate an absence that this transaction is about to publish.
+    // Failed validation removes the still-invisible placeholders in abort().
+    // Index nodes use counted nested CoordDir acquisitions, so releasing a
+    // colliding node does not release a slot already owned by this transaction.
+    if (!reserve_inserts(txn)) {
+      return false;
     }
 
     // ==================== Phase 2: Validation ====================

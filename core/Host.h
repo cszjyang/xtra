@@ -402,9 +402,12 @@ class Host {
 
     workerStopFlag.store(true);
 
-    for (auto i = 0u; i < threads.size(); i++) {
-      workers[i]->onExit();
-      threads[i].join();
+    for (auto &thread : threads) {
+      thread.join();
+    }
+
+    for (auto &worker : workers) {
+      worker->onExit();
     }
 
     // Collect latency stats from all workers on this host

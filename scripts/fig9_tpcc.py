@@ -4,7 +4,12 @@
 import sys
 from pathlib import Path
 
-from common import run_experiments, run_remote_txn_overhead_tpcc
+from common import (
+    FigureResultSession,
+    motor_reference_summary,
+    run_experiments,
+    run_remote_txn_overhead_tpcc,
+)
 
 
 MIB = 1024 * 1024
@@ -28,7 +33,12 @@ def main() -> None:
         "host_num": [8],
         "worker_num": [3],
         "partition_num_per_host": [30],
-        "cross_warehouse_pair": [(10, 15), (40, 55), (70, 95)],
+        # Following TPC-C, NewOrder chooses a remote supply warehouse per
+        # Order Line. With 5--15 Order Lines per transaction, 1%, 5%, and 11%
+        # correspond approximately to the 10%, 40%, and 70% transaction-level
+        # points in Figure 9(c). Payment uses the listed per-transaction
+        # probabilities.
+        "cross_warehouse_pair": [(1, 15), (5, 55), (11, 95)],
         "use_cxl_trans": [1],
         "use_output_thread": [0],
         "migration_policy": ["Clock"],
@@ -44,14 +54,21 @@ def main() -> None:
         "time_to_warmup": [10],
     }
 
-    run_experiments(
-        str(result_dir),
-        configs,
-        run_remote_txn_overhead_tpcc,
-        "Figure 9(c): TPC-C cross-warehouse transactions",
-        compact_mode=True,
-        benchmark_name="tpcc",
-    )
+    description = "Figure 9(c): TPC-C cross-warehouse transactions"
+    with FigureResultSession(
+        result_dir,
+        description,
+        reference_summary=motor_reference_summary("fig9", "tpcc"),
+    ) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_tpcc,
+            description,
+            compact_mode=True,
+            benchmark_name="tpcc",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

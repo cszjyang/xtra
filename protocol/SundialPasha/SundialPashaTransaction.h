@@ -51,10 +51,6 @@ class SundialPashaTransaction {
   std::size_t commit_prepare_time_us = 0;
   std::size_t commit_persistence_time_us = 0;
   std::size_t commit_replication_time_us = 0;
-
-  // pendingResponses blocking statistics
-  std::size_t pending_response_rounds = 0;  // Number of times blocked by pendingResponses
-  std::size_t total_pending_responses = 0;  // Total pendingResponses across all rounds
   virtual void record_commit_replication_time(uint64_t us) { commit_replication_time_us += us; }
 
   virtual size_t get_commit_replication_time() { return commit_replication_time_us; }
@@ -92,10 +88,6 @@ class SundialPashaTransaction {
 
   // Perfect hit is not tracked for SundialPasha, always returns false
   virtual bool is_perfect_hit() { return false; }
-
-  virtual size_t get_pending_response_rounds() { return pending_response_rounds; }
-
-  virtual size_t get_total_pending_responses() { return total_pending_responses; }
 
   virtual void deserialize_lock_status(Decoder &dec) {}
 
@@ -379,10 +371,6 @@ class SundialPashaTransaction {
   process_net_req_and_ret:
     t_local_work.end();
     if (pendingResponses > 0) {
-      // Record pendingResponses blocking statistics
-      pending_response_rounds++;
-      total_pending_responses += pendingResponses;
-
       ScopedTimer t_remote_work([&, this](uint64_t us) { this->record_remote_work_time(us); });
       message_flusher();
       while (pendingResponses > 0) {

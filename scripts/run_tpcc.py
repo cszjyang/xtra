@@ -22,8 +22,8 @@ def print_tpcc_config(config, idx, total_configs):
     """Print TPCC-specific configuration details."""
     neworder_ratio, payment_ratio = config['cross_warehouse_pair']
     print(f"  Partition per host: {config['partition_num_per_host']}")
-    print(f"  NewOrder Cross-Warehouse Ratio: {neworder_ratio}%")
-    print(f"  Payment Cross-Warehouse Ratio: {payment_ratio}%")
+    print(f"  NewOrder Remote Order-Line Ratio: {neworder_ratio}%")
+    print(f"  Payment Cross-Warehouse Transaction Ratio: {payment_ratio}%")
     print(f"  Pre-migrate: {config['pre_migrate']}")
     print(f"  Logging type: {config['logging_type']}")
 
@@ -52,7 +52,7 @@ def main():
     #     'host_num': [8],
     #     'worker_num': [3],
     #     'partition_num_per_host': [1],
-    #     'cross_warehouse_pair': [(60, 90)],
+    #     'cross_warehouse_pair': [(9, 90)],
     #     'use_cxl_trans': [1],
     #     'use_output_thread': [0],
     #     'migration_policy': ['Clock'],
@@ -86,8 +86,11 @@ def main():
         'worker_num': [3],
         # 'partition_num_per_host': [1, 5, 10, 15, 20],
         'partition_num_per_host': [1, 10, 40],
-        # Fig. 9(c) uses [(10, 15), (40, 55), (70, 95)].
-        'cross_warehouse_pair': [(60, 90)],  # Fig. 8: (NewOrder, Payment)
+        # Following TPC-C, NewOrder chooses a remote supply warehouse per
+        # Order Line; Payment uses a per-transaction probability. Figure 9(c)
+        # uses the actual flag pairs [(1, 15), (5, 55), (11, 95)] for its
+        # approximate transaction-level points [(10, 15), (40, 55), (70, 95)].
+        'cross_warehouse_pair': [(9, 90)],
         'use_cxl_trans': [1],
         'use_output_thread': [0],
         'migration_policy': ['Clock',],

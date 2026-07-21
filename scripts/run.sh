@@ -6,9 +6,11 @@ set -uo pipefail
 typeset SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 typeset PROJECT_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 typeset current_date_time="`date +%Y%m%d%H%M`"
-typeset -a BENCHMARK_TARGETS=(bench_ycsb bench_tpcc bench_smallbank bench_tatp)
+typeset -a BENCHMARK_TARGETS=(bench_ycsb bench_tpcc bench_smallbank)
 typeset RUNTIME_PROTOCOL=""
 typeset BENCHMARK_EXECUTABLE=""
+typeset REMOTE_PROJECT_DIR="/root/xtra"
+typeset REMOTE_LOG_DIR="/root/xtra_log"
 
 source "$SCRIPT_DIR/utilities.sh"
 
@@ -17,7 +19,6 @@ function print_usage {
         echo "TPCC: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM PARTITION_NUM_PER_HOST QUERY_TYPE REMOTE_NEWORDER_PERC REMOTE_PAYMENT_PERC USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS"
         echo "YCSB: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM QUERY_TYPE KEYS RW_RATIO ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [KEYS_PER_TXN(optional, default=10)] [GLOBAL_KEY_SPACE(optional, default=true)]"
         echo "SmallBank: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM KEYS ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [GLOBAL_KEY_SPACE(optional, default=true)]"
-        echo "TATP: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM KEYS CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS"
         echo "KILL: None"
         echo "COMPILE: None (builds HCC and NHCC)"
         echo "COMPILE_SYNC: HOST_NUM (builds and deploys HCC and NHCC)"
@@ -39,9 +40,6 @@ function select_runtime_configuration {
                         ;;
                 SmallBank)
                         BASE_EXECUTABLE=bench_smallbank
-                        ;;
-                TATP)
-                        BASE_EXECUTABLE=bench_tatp
                         ;;
                 *)
                         echo "Unsupported workload for binary selection: $WORKLOAD"
@@ -103,7 +101,7 @@ function build_all_variants {
 function kill_prev_exps {
         typeset HOST_NUM=$1
         typeset i=0
-        typeset PROCESS_PATTERN='(^|/)bench_(tpcc|ycsb|smallbank|tatp)(_nhcc)?([[:space:]]|$)'
+        typeset PROCESS_PATTERN='(^|/)bench_(tpcc|ycsb|smallbank)(_nhcc)?([[:space:]]|$)'
 
         echo "killing previous experiments..."
         for (( i=0; i < $HOST_NUM; ++i ))
@@ -114,7 +112,7 @@ function kill_prev_exps {
 
 function delete_log_files {
         typeset MAX_HOST_NUM=8
-        typeset LOG_FILE_NAME=pasha_log_non_group_commit.txt
+        typeset LOG_FILE_NAME=xtra_log_non_group_commit.txt
         typeset i=0
 
         echo "deleting log files..."
@@ -135,7 +133,7 @@ function gather_other_output {
 
         for (( i=1; i < $HOST_NUM; ++i ))
         do
-                ssh_command "cat pasha/output.txt" $i > results/vm_log/$i.txt
+                ssh_command "cat $REMOTE_PROJECT_DIR/output.txt" $i > results/vm_log/$i.txt
         done
 }
 
@@ -154,23 +152,23 @@ function sync_binaries {
         echo "Deleting old binaries..."
         for TARGET in "${BENCHMARK_TARGETS[@]}"
         do
-                rm_files_for_vms "/root/pasha/$TARGET" "$HOST_NUM" || return 1
-                rm_files_for_vms "/root/pasha/${TARGET}_nhcc" "$HOST_NUM" || return 1
+                rm_files_for_vms "$REMOTE_PROJECT_DIR/$TARGET" "$HOST_NUM" || return 1
+                rm_files_for_vms "$REMOTE_PROJECT_DIR/${TARGET}_nhcc" "$HOST_NUM" || return 1
         done
 
         # Step 3: Ensure the destination directory exists.
-        echo "Creating pasha directory..."
+        echo "Creating XTRA directory..."
         for (( i=0; i < $HOST_NUM; ++i ))
         do
-                ssh_command "mkdir -p /root/pasha" "$i" || return 1
+                ssh_command "mkdir -p $REMOTE_PROJECT_DIR" "$i" || return 1
         done
 
         # Step 4: Sync both complete build variants.
         echo "Syncing executables and configs..."
         for TARGET in "${BENCHMARK_TARGETS[@]}"
         do
-                sync_files "$PROJECT_ROOT/build/hcc/$TARGET" /root/pasha/ "$HOST_NUM" || return 1
-                sync_files "$PROJECT_ROOT/build/nhcc/${TARGET}_nhcc" /root/pasha/ "$HOST_NUM" || return 1
+                sync_files "$PROJECT_ROOT/build/hcc/$TARGET" "$REMOTE_PROJECT_DIR/" "$HOST_NUM" || return 1
+                sync_files "$PROJECT_ROOT/build/nhcc/${TARGET}_nhcc" "$REMOTE_PROJECT_DIR/" "$HOST_NUM" || return 1
         done
 
         echo "Binary sync completed successfully!"
@@ -238,7 +236,7 @@ function run_exp_tpcc {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -251,7 +249,7 @@ function run_exp_tpcc {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -266,7 +264,7 @@ function run_exp_tpcc {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -277,7 +275,7 @@ function run_exp_tpcc {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -290,7 +288,7 @@ function run_exp_tpcc {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -303,7 +301,7 @@ function run_exp_tpcc {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -318,7 +316,7 @@ function run_exp_tpcc {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -331,7 +329,7 @@ function run_exp_tpcc {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -346,7 +344,7 @@ function run_exp_tpcc {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -357,7 +355,7 @@ function run_exp_tpcc {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -370,7 +368,7 @@ function run_exp_tpcc {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -383,7 +381,7 @@ function run_exp_tpcc {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -453,7 +451,7 @@ function run_exp_ycsb {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -466,7 +464,7 @@ function run_exp_ycsb {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -481,7 +479,7 @@ function run_exp_ycsb {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -492,7 +490,7 @@ function run_exp_ycsb {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -505,7 +503,7 @@ function run_exp_ycsb {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -518,7 +516,7 @@ function run_exp_ycsb {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -533,7 +531,7 @@ function run_exp_ycsb {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -546,7 +544,7 @@ function run_exp_ycsb {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -561,7 +559,7 @@ function run_exp_ycsb {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -572,7 +570,7 @@ function run_exp_ycsb {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -585,7 +583,7 @@ function run_exp_ycsb {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -598,7 +596,7 @@ function run_exp_ycsb {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -666,7 +664,7 @@ function run_exp_smallbank {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -679,7 +677,7 @@ function run_exp_smallbank {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -694,7 +692,7 @@ function run_exp_smallbank {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -705,7 +703,7 @@ function run_exp_smallbank {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -718,7 +716,7 @@ function run_exp_smallbank {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -731,7 +729,7 @@ function run_exp_smallbank {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -746,7 +744,7 @@ function run_exp_smallbank {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -759,7 +757,7 @@ function run_exp_smallbank {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -774,7 +772,7 @@ function run_exp_smallbank {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -785,7 +783,7 @@ function run_exp_smallbank {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -798,7 +796,7 @@ function run_exp_smallbank {
                 # launch 1-$HOST_NUM processes
                 for (( i=1; i < $HOST_NUM; ++i ))
                 do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
+                        ssh_command "cd $REMOTE_PROJECT_DIR; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
                                 --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                                 --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                                 --partitioner=hash --hstore_command_logging=false
@@ -811,7 +809,7 @@ function run_exp_smallbank {
                 done
 
                 # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
+                ssh_command "cd $REMOTE_PROJECT_DIR; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
                         --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
                         --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
                         --partitioner=hash --hstore_command_logging=false
@@ -821,213 +819,6 @@ function run_exp_smallbank {
                         --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
                         --pre_migrate=$PRE_MIGRATE
                         --protocol=XTRA --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO --global_key_space=$GLOBAL_KEY_SPACE" 0
-
-        else
-                echo "Protocol not supported!"
-                exit -1
-        fi
-
-        if [ $GATHER_OUTPUT == 1 ]; then
-                gather_other_output $HOST_NUM
-        fi
-
-        kill_prev_exps $HOST_NUM
-}
-
-function run_exp_tatp {
-        if [ $# != 25 ]; then
-                print_usage
-                exit -1
-        fi
-        typeset PROTOCOL=$1
-        typeset HOST_NUM=$2
-        typeset WORKER_NUM=$3
-        typeset KEYS=$4
-        typeset ZIPF_THETA=$5
-        typeset CROSS_RATIO=$6
-        typeset USE_CXL_TRANS=$7
-        typeset USE_OUTPUT_THREAD=$8
-        typeset CXL_TRANS_ENTRY_STRUCT_SIZE=$9
-        typeset CXL_TRANS_ENTRY_NUM=${10}
-        typeset ENABLE_MIGRATION_OPTIMIZATION=${11}
-        typeset MIGRATION_POLICY=${12}
-        typeset WHEN_TO_MOVE_OUT=${13}
-        typeset HW_CC_BUDGET=${14}
-        typeset ENABLE_SCC=${15}
-        typeset SCC_MECH=${16}
-        typeset PRE_MIGRATE=${17}
-        typeset TIME_TO_RUN=${18}
-        typeset TIME_TO_WARMUP=${19}
-        typeset LOG_PATH=${20}
-        typeset LOTUS_CHECKPOINT=${21}
-        typeset WAL_GROUP_COMMIT_TIME=${22}
-        typeset WAL_GROUP_COMMIT_BATCH_SIZE=${23}
-        typeset MODEL_CXL_SEARCH_OVERHEAD=${24}
-        typeset GATHER_OUTPUT=${25}
-
-        typeset PARTITION_NUM=$(expr $HOST_NUM \* 1)    # one partition per host
-        typeset SERVER_STRING=$(print_server_string $HOST_NUM)
-        typeset i=0
-
-        kill_prev_exps $HOST_NUM
-        delete_log_files
-        init_cxl_for_vms $HOST_NUM
-
-        if [ $PROTOCOL = "SundialPasha" ]; then
-                # launch 1-$HOST_NUM processes
-                for (( i=1; i < $HOST_NUM; ++i ))
-                do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
-                                --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                                --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                                --partitioner=hash --hstore_command_logging=false
-                                --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                                --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                                --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                                --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH
-                                --pre_migrate=$PRE_MIGRATE
-                                --protocol=SundialPasha --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO &> output.txt < /dev/null &" $i
-                done
-
-                # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
-                        --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                        --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                        --partitioner=hash --hstore_command_logging=false
-                        --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                        --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                        --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                        --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH
-                        --pre_migrate=$PRE_MIGRATE
-                        --protocol=SundialPasha --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO" 0
-
-        elif [ $PROTOCOL = "Sundial" ]; then
-                # launch 1-$HOST_NUM processes
-                for (( i=1; i < $HOST_NUM; ++i ))
-                do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
-                                --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                                --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                                --partitioner=hash --hstore_command_logging=false
-                                --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                                --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                                --protocol=Sundial --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO &> output.txt < /dev/null &" $i
-                done
-
-                # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
-                        --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                        --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                        --partitioner=hash --hstore_command_logging=false
-                        --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                        --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                        --protocol=Sundial --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO" 0
-
-        elif [ $PROTOCOL = "TwoPLPasha" ]; then
-                # launch 1-$HOST_NUM processes
-                for (( i=1; i < $HOST_NUM; ++i ))
-                do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
-                                --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                                --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                                --partitioner=hash --hstore_command_logging=false
-                                --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                                --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                                --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                                --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
-                                --pre_migrate=$PRE_MIGRATE
-                                --protocol=TwoPLPasha --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO &> output.txt < /dev/null &" $i
-                done
-
-                # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
-                        --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                        --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                        --partitioner=hash --hstore_command_logging=false
-                        --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                        --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                        --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                        --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
-                        --pre_migrate=$PRE_MIGRATE
-                        --protocol=TwoPLPasha --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO" 0
-
-        elif [ $PROTOCOL = "TwoPLPashaPhantom" ]; then
-                # launch 1-$HOST_NUM processes
-                for (( i=1; i < $HOST_NUM; ++i ))
-                do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
-                                --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                                --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                                --partitioner=hash --hstore_command_logging=false
-                                --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                                --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                                --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                                --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --enable_phantom_detection=false --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
-                                --pre_migrate=$PRE_MIGRATE
-                                --protocol=TwoPLPasha --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO &> output.txt < /dev/null &" $i
-                done
-
-                # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
-                        --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                        --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                        --partitioner=hash --hstore_command_logging=false
-                        --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                        --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                        --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                        --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --enable_phantom_detection=false --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
-                        --pre_migrate=$PRE_MIGRATE
-                        --protocol=TwoPLPasha --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO" 0
-
-        elif [ $PROTOCOL = "TwoPL" ]; then
-                # launch 1-$HOST_NUM processes
-                for (( i=1; i < $HOST_NUM; ++i ))
-                do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
-                                --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                                --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                                --partitioner=hash --hstore_command_logging=false
-                                --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                                --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                                --protocol=TwoPL --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO &> output.txt < /dev/null &" $i
-                done
-
-                # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
-                        --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                        --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                        --partitioner=hash --hstore_command_logging=false
-                        --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                        --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                        --protocol=TwoPL --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO" 0
-        
-        elif [ $PROTOCOL = "XTRA" ]; then
-                # launch 1-$HOST_NUM processes
-                for (( i=1; i < $HOST_NUM; ++i ))
-                do
-                        ssh_command "cd pasha; nohup ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=$i --servers=\"$SERVER_STRING\"
-                                --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                                --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                                --partitioner=hash --hstore_command_logging=false
-                                --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                                --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                                --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                                --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
-                                --pre_migrate=$PRE_MIGRATE
-                                --protocol=XTRA --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO &> output.txt < /dev/null &" $i
-                done
-
-                # launch the first process
-                ssh_command "cd pasha; ./$BENCHMARK_EXECUTABLE --logtostderr=1 --id=0 --servers=\"$SERVER_STRING\"
-                        --threads=$WORKER_NUM --partition_num=$PARTITION_NUM --granule_count=2000
-                        --log_path=$LOG_PATH --lotus_checkpoint=$LOTUS_CHECKPOINT --persist_latency=0 --wal_group_commit_time=$WAL_GROUP_COMMIT_TIME --wal_group_commit_size=$WAL_GROUP_COMMIT_BATCH_SIZE
-                        --partitioner=hash --hstore_command_logging=false
-                        --replica_group=1 --lock_manager=0 --batch_flush=1 --lotus_async_repl=true --batch_size=0 --time_to_run=$TIME_TO_RUN --time_to_warmup=$TIME_TO_WARMUP
-                        --use_cxl_transport=$USE_CXL_TRANS --use_output_thread=$USE_OUTPUT_THREAD --cxl_trans_entry_struct_size=$CXL_TRANS_ENTRY_STRUCT_SIZE --cxl_trans_entry_num=$CXL_TRANS_ENTRY_NUM
-                        --enable_migration_optimization=$ENABLE_MIGRATION_OPTIMIZATION --migration_policy=$MIGRATION_POLICY --when_to_move_out=$WHEN_TO_MOVE_OUT --hw_cc_budget=$HW_CC_BUDGET
-                        --enable_scc=$ENABLE_SCC --scc_mechanism=$SCC_MECH --model_cxl_search_overhead=$MODEL_CXL_SEARCH_OVERHEAD
-                        --pre_migrate=$PRE_MIGRATE
-                        --protocol=XTRA --keys=$KEYS --zipf=$ZIPF_THETA --cross_ratio=$CROSS_RATIO" 0
 
         else
                 echo "Protocol not supported!"
@@ -1095,7 +886,7 @@ if [ $RUN_TYPE = "TPCC" ]; then
                 typeset CXL_TRANS_ENTRY_NUM=$BASELINE_CXL_TRANS_ENTRY_NUM
         fi
 
-        typeset LOG_PATH="/root/pasha_log"
+        typeset LOG_PATH="$REMOTE_LOG_DIR"
         if [ $LOGGING_TYPE = "CXL_WAL" ]; then
                 typeset LOTUS_CHECKPOINT=1
                 typeset WAL_GROUP_COMMIT_TIME=0
@@ -1183,7 +974,7 @@ elif [ $RUN_TYPE = "YCSB" ]; then
                 typeset CXL_TRANS_ENTRY_NUM=$BASELINE_CXL_TRANS_ENTRY_NUM
         fi
 
-        typeset LOG_PATH="/root/pasha_log"
+        typeset LOG_PATH="$REMOTE_LOG_DIR"
         if [ $LOGGING_TYPE = "CXL_WAL" ]; then
                 typeset LOTUS_CHECKPOINT=1
                 typeset WAL_GROUP_COMMIT_TIME=0
@@ -1265,7 +1056,7 @@ elif [ $RUN_TYPE = "SmallBank" ]; then
                 typeset CXL_TRANS_ENTRY_NUM=$BASELINE_CXL_TRANS_ENTRY_NUM
         fi
 
-        typeset LOG_PATH="/root/pasha_log"
+        typeset LOG_PATH="$REMOTE_LOG_DIR"
         if [ $LOGGING_TYPE = "CXL_WAL" ]; then
                 typeset LOTUS_CHECKPOINT=1
                 typeset WAL_GROUP_COMMIT_TIME=0
@@ -1286,67 +1077,6 @@ elif [ $RUN_TYPE = "SmallBank" ]; then
         fi
 
         run_exp_smallbank $PROTOCOL $HOST_NUM $WORKER_NUM $KEYS $ZIPF_THETA $CROSS_RATIO $USE_CXL_TRANS $USE_OUTPUT_THREAD $CXL_TRANS_ENTRY_STRUCT_SIZE $CXL_TRANS_ENTRY_NUM $ENABLE_MIGRATION_OPTIMIZATION $MIGRATION_POLICY $WHEN_TO_MOVE_OUT $HW_CC_BUDGET $ENABLE_SCC $SCC_MECH $PRE_MIGRATE $TIME_TO_RUN $TIME_TO_WARMUP $LOG_PATH $LOTUS_CHECKPOINT $WAL_GROUP_COMMIT_TIME $WAL_GROUP_COMMIT_BATCH_SIZE $MODEL_CXL_SEARCH_OVERHEAD $GATHER_OUTPUT $GLOBAL_KEY_SPACE
-        exit 0
-
-elif [ $RUN_TYPE = "TATP" ]; then
-        if [ $# != 22 ]; then
-                print_usage
-                exit -1
-        fi
-
-        typeset SYSTEM_NAME=$2
-        select_runtime_configuration "$RUN_TYPE" "$SYSTEM_NAME" || exit 1
-        typeset PROTOCOL=$RUNTIME_PROTOCOL
-        typeset HOST_NUM=$3
-        typeset WORKER_NUM=$4
-        typeset KEYS=$5
-        typeset ZIPF_THETA=$6
-        typeset CROSS_RATIO=$7
-        typeset USE_CXL_TRANS=$8
-        typeset USE_OUTPUT_THREAD=$9
-        typeset ENABLE_MIGRATION_OPTIMIZATION=${10}
-        typeset MIGRATION_POLICY=${11}
-        typeset WHEN_TO_MOVE_OUT=${12}
-        typeset HW_CC_BUDGET=${13}
-        typeset ENABLE_SCC=${14}
-        typeset SCC_MECH=${15}
-        typeset PRE_MIGRATE=${16}
-        typeset TIME_TO_RUN=${17}
-        typeset TIME_TO_WARMUP=${18}
-        typeset LOGGING_TYPE=${19}
-        typeset EPOCH_LEN=${20}
-        typeset MODEL_CXL_SEARCH_OVERHEAD=${21}
-        typeset GATHER_OUTPUT=${22}
-
-        if [ $PROTOCOL = "SundialPasha" ] || [ $PROTOCOL = "TwoPLPasha" ] || [ $PROTOCOL = "XTRA" ]; then
-                typeset CXL_TRANS_ENTRY_STRUCT_SIZE=$PASHA_CXL_TRANS_ENTRY_STRUCT_SIZE
-                typeset CXL_TRANS_ENTRY_NUM=$PASHA_CXL_TRANS_ENTRY_NUM
-        else
-                typeset CXL_TRANS_ENTRY_STRUCT_SIZE=$BASELINE_CXL_TRANS_ENTRY_STRUCT_SIZE
-                typeset CXL_TRANS_ENTRY_NUM=$BASELINE_CXL_TRANS_ENTRY_NUM
-        fi
-
-        typeset LOG_PATH="/root/pasha_log"
-        if [ $LOGGING_TYPE = "CXL_WAL" ]; then
-                typeset LOTUS_CHECKPOINT=1
-                typeset WAL_GROUP_COMMIT_TIME=0
-                typeset WAL_GROUP_COMMIT_BATCH_SIZE=0
-
-        elif [ $LOGGING_TYPE = "GROUP_WAL" ]; then
-                typeset LOTUS_CHECKPOINT=1
-                typeset WAL_GROUP_COMMIT_TIME=$EPOCH_LEN   # SiloR uses 40ms
-                typeset WAL_GROUP_COMMIT_BATCH_SIZE=10
-
-        elif [ $LOGGING_TYPE = "BLACKHOLE" ]; then
-                typeset LOTUS_CHECKPOINT=0
-                typeset WAL_GROUP_COMMIT_TIME=0
-                typeset WAL_GROUP_COMMIT_BATCH_SIZE=0
-        else
-                print_usage
-                exit -1
-        fi
-
-        run_exp_tatp $PROTOCOL $HOST_NUM $WORKER_NUM $KEYS $ZIPF_THETA $CROSS_RATIO $USE_CXL_TRANS $USE_OUTPUT_THREAD $CXL_TRANS_ENTRY_STRUCT_SIZE $CXL_TRANS_ENTRY_NUM $ENABLE_MIGRATION_OPTIMIZATION $MIGRATION_POLICY $WHEN_TO_MOVE_OUT $HW_CC_BUDGET $ENABLE_SCC $SCC_MECH $PRE_MIGRATE $TIME_TO_RUN $TIME_TO_WARMUP $LOG_PATH $LOTUS_CHECKPOINT $WAL_GROUP_COMMIT_TIME $WAL_GROUP_COMMIT_BATCH_SIZE $MODEL_CXL_SEARCH_OVERHEAD $GATHER_OUTPUT
         exit 0
 elif [ $RUN_TYPE = "KILL" ]; then
         if [ $# != 2 ]; then

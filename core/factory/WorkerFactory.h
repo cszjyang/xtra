@@ -7,7 +7,6 @@
 #include <unordered_set>
 
 #include "benchmark/smallbank/Workload.h"
-#include "benchmark/tatp/Workload.h"
 #include "benchmark/tpcc/Workload.h"
 #include "benchmark/ycsb/Workload.h"
 #include "core/Defs.h"
@@ -46,13 +45,6 @@ class InferType<star::smallbank::Context> {
  public:
   template <class Transaction>
   using WorkloadType = star::smallbank::Workload<Transaction>;
-};
-
-template <>
-class InferType<star::tatp::Context> {
- public:
-  template <class Transaction>
-  using WorkloadType = star::tatp::Workload<Transaction>;
 };
 
 class WorkerFactory {

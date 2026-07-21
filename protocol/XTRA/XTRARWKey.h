@@ -31,19 +31,6 @@ class XTRARWKey {
     return (bitvec >> LOCAL_INDEX_READ_BIT_OFFSET) & LOCAL_INDEX_READ_BIT_MASK;
   }
 
-  // read lock bit
-
-  void set_read_lock_bit() {
-    clear_read_lock_bit();
-    bitvec |= READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET;
-  }
-
-  void clear_read_lock_bit() { bitvec &= ~(READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET); }
-
-  uint64_t get_read_lock_bit() const {
-    return (bitvec >> READ_LOCK_BIT_OFFSET) & READ_LOCK_BIT_MASK;
-  }
-
   // write lock bit
 
   void set_write_lock_bit() {
@@ -55,6 +42,15 @@ class XTRARWKey {
 
   uint64_t get_write_lock_bit() const {
     return (bitvec >> WRITE_LOCK_BIT_OFFSET) & WRITE_LOCK_BIT_MASK;
+  }
+
+  // Whether this entry acquired the CoordSlot ownership that must be released.
+  void set_coord_slot_owner_bit() {
+    bitvec |= COORD_SLOT_OWNER_BIT_MASK << COORD_SLOT_OWNER_BIT_OFFSET;
+  }
+
+  uint64_t get_coord_slot_owner_bit() const {
+    return (bitvec >> COORD_SLOT_OWNER_BIT_OFFSET) & COORD_SLOT_OWNER_BIT_MASK;
   }
 
   // read lock request bit
@@ -170,16 +166,17 @@ class XTRARWKey {
   /*
    * A bitvec is a 64-bit word.
    *
-   * [ table id (5) ] | partition id (32) | unused bit (14) |
-   *   write lock request bit (1) | read lock request bit (1)
-   *   write lock bit(1) | read lock bit (1) | local index read (1)  ]
+   * [ unused bits (2) | table id (5) | granule id (18) |
+   *   partition id (20) | unused bits (11) | CoordSlot owner bit (1) |
+   *   scan-only flags (2) |
+   *   write lock request bit (1) | read lock request bit (1) |
+   *   write lock bit (1) | unused bit (1) | local index read (1) ]
    *
    * Scan-only flags are defined in XTRAScanKey (offsets 5-6).
    *
    *
    * local index read  is set when the read is from a local read only index.
    * write lock bit is set when a write lock is acquired.
-   * read lock bit is set when a read lock is acquired.
    * write lock request bit is set when a write lock request is needed.
    * read lock request bit is set when a read lock request is needed.
    *
@@ -215,8 +212,8 @@ class XTRARWKey {
   static constexpr uint64_t WRITE_LOCK_BIT_MASK = 0x1;
   static constexpr uint64_t WRITE_LOCK_BIT_OFFSET = 2;
 
-  static constexpr uint64_t READ_LOCK_BIT_MASK = 0x1;
-  static constexpr uint64_t READ_LOCK_BIT_OFFSET = 1;
+  static constexpr uint64_t COORD_SLOT_OWNER_BIT_MASK = 0x1;
+  static constexpr uint64_t COORD_SLOT_OWNER_BIT_OFFSET = 7;
 
   static constexpr uint64_t LOCAL_INDEX_READ_BIT_MASK = 0x1;
   static constexpr uint64_t LOCAL_INDEX_READ_BIT_OFFSET = 0;

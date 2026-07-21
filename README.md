@@ -15,7 +15,7 @@ The repository contains:
 - XTRA (`protocol/XTRA/`);
 - Tigon (`protocol/TwoPLPasha/`);
 - Sundial-CXL (`protocol/SundialPasha/`);
-- YCSB, SmallBank, TPC-C, and TATP benchmark drivers;
+- YCSB, SmallBank, and TPC-C benchmark drivers;
 - scripts for creating a VM-based CXL pod and running experiments.
 
 In this artifact, the Tigon and Sundial-CXL baselines are based on the
@@ -33,8 +33,8 @@ real CXL memory NUMA node or by a remote NUMA node.
 
 *Figure reproduced from the [Tigon artifact](https://github.com/ut-datasys/tigon).*
 
-The evaluation uses 8 VMs, 4 vCPUs per VM, approximately 32 GiB of local memory
-per VM, and 3 transaction workers per VM. The original Tigon artifact uses five
+The evaluation uses 8 VMs, 4 vCPUs per VM, 28 GiB of local memory per VM, and
+3 transaction workers per VM. The original Tigon artifact uses five
 vCPUs per VM: three for transaction workers, one for message dispatch, and one
 for group-commit logging. Since all systems in our evaluation use per-worker
 CXL-backed WAL, no dedicated logging thread is needed, allowing the baselines to
@@ -49,7 +49,9 @@ vCPU for transaction execution.
 - The VM scripts change host-level CPU settings and should be run on a dedicated
   test machine.
 - Reconfiguring a DAX device as system RAM destroys data stored on that device.
-- Motor requires a separate multi-machine RDMA testbed. Refer to the
+- Motor requires a separate multi-machine RDMA testbed. We provide the Figure 8
+  and 9 reference results measured on our RDMA cluster in
+  [`results/motor`](results/motor). Refer to the
   [Motor artifact](https://github.com/minghust/motor) to rerun that baseline.
 
 ## Testbed Setup
@@ -68,8 +70,9 @@ vCPU for transaction execution.
 - At least 128 GB of memory on the remote NUMA node to emulate CXL memory;
 - Ubuntu 22.04.
 
-The provided configuration allocates 31,744 MiB of local memory to each VM, so
-the compute NUMA node needs approximately 248 GiB of available memory.
+The provided configuration allocates 28,672 MiB (28 GiB) of local memory to
+each VM. Eight guests therefore require 224 GiB on the compute NUMA node, plus
+additional capacity for host and QEMU overhead.
 
 ### Setup VM-based CXL Pod Emulation from Scratch
 
@@ -128,10 +131,10 @@ Build and deploy both XTRA configurations to all eight VMs:
 ```
 
 The command creates two independent compile-time configurations and deploys all
-eight benchmark executables:
+six benchmark executables:
 
 - `build/hcc` uses `ENABLE_LAMPORT_FAST=OFF` and produces `bench_ycsb`,
-  `bench_smallbank`, `bench_tpcc`, and `bench_tatp`;
+  `bench_smallbank`, and `bench_tpcc`;
 - `build/nhcc` uses `ENABLE_LAMPORT_FAST=ON` and produces the corresponding
   `_nhcc` executables, such as `bench_ycsb_nhcc`.
 
@@ -143,19 +146,19 @@ switching between `XTRA` and `XTRA-NHCC` experiments.
 
 ## Hello-World Example
 
-The following command runs XTRA on the small TPC-C configuration: 24 warehouses
-in total, 3 transaction workers per VM, and 60%/90% cross-warehouse NewOrder and
-Payment transactions.
+The following command runs XTRA on the small YCSB configuration: 2.4 million
+records in total, 3 transaction workers per VM, 10 accesses per transaction,
+5% writes, and Zipf `theta=0.7`.
 
 ```bash
-./scripts/run.sh TPCC XTRA 8 3 3 mixed 60 90 1 0 1 Clock OnDemand \
-  209715200 1 WriteThrough NonPart 40 10 CXL_WAL 10000 0 0
+./scripts/run.sh YCSB XTRA 8 3 rmw 300000 95 0.7 0 1 0 1 \
+  Clock OnDemand 209715200 1 WriteThrough NonPart 40 10 \
+  CXL_WAL 10000 0 0 10 true
 ```
 
-The final output should contain `Global Stats` and a successful TPC-C
-consistency check. `TIME_TO_RUN` includes warmup time, so `40 10` represents a
-10-second warmup followed by the 30-second measurement interval used in the
-paper.
+The final output should contain `Global Stats`. `TIME_TO_RUN` includes warmup
+time, so `40 10` represents a 10-second warmup followed by the 30-second
+measurement interval used in the paper.
 
 ## Experimental Configuration
 
@@ -164,7 +167,7 @@ paper.
 | Parameter | Value |
 |---|---|
 | Hosts | 8 VMs |
-| Resources per VM | 4 vCPUs and approximately 32 GiB local memory |
+| Resources per VM | 4 vCPUs and 28 GiB local memory |
 | Transaction workers | 3 per VM |
 | Shared CXL memory | 128 GiB |
 | Coordination Directory / HCC budget | 200 MiB |
@@ -188,7 +191,7 @@ warehouse count.
 |---|---:|---:|---:|---|
 | YCSB | 2.4M records (`KEYS=300000`) | 10M (`KEYS=1250000`) | 40M (`KEYS=5000000`) | 4-byte keys, 128-byte values, 10 accesses/transaction, 5% writes, Zipf `theta=0.7` |
 | SmallBank | 1.2M accounts (`KEYS=150000`) | 5M (`KEYS=625000`) | 20M (`KEYS=2500000`) | Standard transaction mix, Zipf `theta=0.7` |
-| TPC-C | 24 warehouses (`PARTITION_NUM_PER_HOST=3`) | 240 (`=30`) | 960 (`=120`) | Standard mix; 60%/90% cross-warehouse NewOrder/Payment |
+| TPC-C | 24 warehouses (`PARTITION_NUM_PER_HOST=3`) | 240 (`=30`) | 960 (`=120`) | Standard mix; approximately 60%/90% cross-warehouse NewOrder/Payment transactions |
 
 For YCSB, `RW_RATIO` is the read percentage, so 5% writes corresponds to
 `RW_RATIO=95`. The paper uses a global key space, configured with
@@ -205,37 +208,42 @@ under `results/paper-run/fig8/ycsb/`:
 python3 scripts/fig8_ycsb.py results/paper-run
 ```
 
-Use a fresh result root for each complete reproduction run because raw benchmark
-logs are append-only. Run the in-repository series for Figures 8--11 with:
+Use a fresh result root for each complete reproduction run. Each Figure script
+refuses to reuse a non-empty Figure/workload directory, stops on a failed or
+incomplete benchmark, and records the exact commands and source revision. Run
+the in-repository series for Figures 8--11 with the same result root; their
+Figure/workload subdirectories remain independent. Approximate wall times shown
+below were observed on the authors' eight-VM setup and may vary by machine:
 
 ```bash
-python3 scripts/fig8_ycsb.py results/paper-run
-python3 scripts/fig8_smallbank.py results/paper-run
-python3 scripts/fig8_tpcc.py results/paper-run
+python3 scripts/fig8_ycsb.py results/paper-run       # About 1 hour
+python3 scripts/fig8_smallbank.py results/paper-run  # About 1 hour
+python3 scripts/fig8_tpcc.py results/paper-run       # About 1 hour
 
-python3 scripts/fig9_ycsb.py results/paper-run
-python3 scripts/fig9_smallbank.py results/paper-run
-python3 scripts/fig9_tpcc.py results/paper-run
+python3 scripts/fig9_ycsb.py results/paper-run       # About 1.5 hours
+python3 scripts/fig9_smallbank.py results/paper-run  # About 1.5 hours
+python3 scripts/fig9_tpcc.py results/paper-run       # About 1 hour
 
-python3 scripts/fig10_ycsb.py results/paper-run
-python3 scripts/fig10_smallbank.py results/paper-run
-python3 scripts/fig10_tpcc.py results/paper-run
+python3 scripts/fig10_ycsb.py results/paper-run       # About 1.5 hours
+python3 scripts/fig10_smallbank.py results/paper-run  # About 1.5 hours
+python3 scripts/fig10_tpcc.py results/paper-run       # About 2 hours
 
-python3 scripts/fig11_ycsb.py results/paper-run
-python3 scripts/fig11_smallbank.py results/paper-run
-python3 scripts/fig11_tpcc.py results/paper-run
+python3 scripts/fig11_ycsb.py results/paper-run       # About 1 hour
+python3 scripts/fig11_smallbank.py results/paper-run  # About 1 hour
+python3 scripts/fig11_tpcc.py results/paper-run       # About 1 hour
 ```
 
-The scripts use `TwoPLPasha` for Tigon and `SundialPasha` for Sundial-CXL.
-`XTRA` selects the HCC build, while `XTRA-NHCC` selects the NHCC build. The
-Figure 11 scripts store the 200/100/50/10 MiB HCC runs under `hcc/`. The logical
-0 MiB HCC point is stored under `hcc0/`; it runs `XTRA-NHCC` with a 200 MiB
-Coordination Directory in NHCC memory.
-
-Motor requires the separate RDMA environment noted above. The initial artifact
-does not include the Figure 11 `XTRA w/o OCC` series or the Figure 12 coherence
-ablation. The generic `run_ycsb.py`, `run_smallbank.py`, and `run_tpcc.py`
-drivers remain available for custom experiments.
+Each Figure/workload directory contains the per-configuration raw logs,
+`manifest.json`, and an aggregated `summary.csv`. The manifest records the
+complete configuration matrices and source revision. The summary contains only
+the system, dimensions varied by that Figure, throughput, and P50/P99 latency.
+For Figures 8 and 9, `summary.csv` also includes the Motor reference rows from
+[`results/motor`](results/motor). Each locally executed configuration has a raw
+log recording the exact command, timestamps, build mode, and validation status.
+A running or failed sweep keeps `.partial` files so incomplete output cannot be
+mistaken for a validated result. A raw log becomes final only after the
+benchmark exits successfully, prints the expected build mode, and produces a
+valid `Global Stats` line.
 
 ## Provenance and License
 

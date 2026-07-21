@@ -56,14 +56,7 @@ struct SundialPashaMetadataShared {
     pthread_spin_init(&latch, PTHREAD_PROCESS_SHARED);
   }
 
-  void lock() {
-  retry:
-    if (pthread_spin_trylock(&latch) == 0) {
-      return;
-    } else {
-      goto retry;
-    }
-  }
+  void lock() { pthread_spin_lock(&latch); }
 
   void unlock() { pthread_spin_unlock(&latch); }
 
@@ -289,13 +282,9 @@ class SundialPashaHelper {
       std::memcpy(data_ptr, value, value_size);
       lmeta->wts = lmeta->rts = commit_ts;
     } else {
-      void *data_ptr = std::get<1>(row);
-      std::memcpy(data_ptr, value, value_size);
-      lmeta->wts = lmeta->rts = commit_ts;
-
       SundialPashaMetadataShared *smeta =
           reinterpret_cast<SundialPashaMetadataShared *>(lmeta->migrated_row);
-      data_ptr = lmeta->migrated_row + sizeof(SundialPashaMetadataShared);
+      void *data_ptr = lmeta->migrated_row + sizeof(SundialPashaMetadataShared);
       smeta->lock();
       CHECK(smeta->is_valid == true);
       CHECK(smeta->owner == transaction_id);

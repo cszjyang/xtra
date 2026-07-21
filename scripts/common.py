@@ -4,16 +4,395 @@ Common benchmark execution functions for TPCC and YCSB workloads.
 Provides functions to run database benchmarks and save results to files.
 """
 
-import subprocess
+import csv
+import json
 import re
-from pathlib import Path
-from typing import List, Callable, Dict, Any, Optional, Tuple
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
 from itertools import product
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def _get_script_dir() -> Path:
     """Get the scripts directory path."""
     return Path(__file__).parent
+
+
+def motor_reference_summary(figure: str, workload: str) -> Path:
+    """Return the tracked Motor reference summary for one Figure panel."""
+    return (
+        _get_script_dir().parent
+        / "results"
+        / "motor"
+        / figure
+        / workload
+        / "summary.csv"
+    )
+
+
+def _utc_now() -> str:
+    """Return a stable, timezone-qualified UTC timestamp."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+@lru_cache(maxsize=1)
+def _get_source_identity() -> Tuple[str, bool]:
+    """Return the repository commit and whether the source tree is dirty."""
+    project_root = _get_script_dir().parent
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(project_root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "-C", str(project_root), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+        return commit, dirty
+    except (OSError, subprocess.CalledProcessError):
+        return "unavailable", False
+
+
+def _expected_build_mode(system_name: str) -> str:
+    """Map the artifact-level system selector to its compiled build mode."""
+    return "NHCC" if system_name == "XTRA-NHCC" else "HCC"
+
+
+class BenchmarkRunError(RuntimeError):
+    """Raised when a benchmark does not produce a validated result."""
+
+
+@dataclass(frozen=True)
+class BenchmarkRunResult:
+    """Validated metrics and provenance for one benchmark process."""
+
+    metrics: Dict[str, float]
+    command: str
+    started_at_utc: str
+    finished_at_utc: str
+    source_commit: str
+    source_dirty: bool
+    system_name: str
+    expected_build_mode: str
+    observed_build_mode: str
+    output_file: Path
+
+
+def _csv_value(value: Any) -> Any:
+    """Serialize compound configuration values without losing structure."""
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, separators=(",", ":"))
+    if isinstance(value, bool):
+        return str(value).lower()
+    return value
+
+
+class FigureResultSession:
+    """Own one Figure/workload result directory and finalize it atomically."""
+
+    _MANIFEST_PARTIAL = "manifest.json.partial"
+    _SUMMARY_PARTIAL = "summary.csv.partial"
+    _SUMMARY_METRICS = (
+        "throughput_txn_per_sec",
+        "p50_latency_us",
+        "p99_latency_us",
+    )
+
+    def __init__(
+        self,
+        result_dir: Path,
+        description: str,
+        reference_summary: Optional[Path] = None,
+        summary_dimension_scales: Optional[
+            Dict[str, Tuple[str, int]]
+        ] = None,
+    ) -> None:
+        self.result_dir = result_dir
+        self.description = description
+        self._reference_summary_path = reference_summary
+        self._summary_dimension_scales = dict(summary_dimension_scales or {})
+        self._reference_fieldnames: List[str] = []
+        self._reference_rows: List[Dict[str, Any]] = []
+        self._reference_systems: List[str] = []
+        self._manifest_path = result_dir / self._MANIFEST_PARTIAL
+        self._summary_path = result_dir / self._SUMMARY_PARTIAL
+        self._rows: List[Dict[str, Any]] = []
+        self._sweep_fieldnames: List[str] = []
+        self._experiments: List[Dict[str, Any]] = []
+        self._started_at_utc = ""
+        self._source_commit = "unavailable"
+        self._source_dirty = False
+
+    def __enter__(self) -> "FigureResultSession":
+        self._load_reference_summary()
+        self.result_dir.parent.mkdir(parents=True, exist_ok=True)
+        if self.result_dir.exists():
+            if not self.result_dir.is_dir():
+                raise FileExistsError(
+                    f"Result path exists and is not a directory: {self.result_dir}"
+                )
+            if any(self.result_dir.iterdir()):
+                raise FileExistsError(
+                    "Result directory is not empty; choose a fresh RESULT_ROOT_DIR: "
+                    f"{self.result_dir}"
+                )
+        else:
+            self.result_dir.mkdir()
+
+        self._started_at_utc = _utc_now()
+        self._source_commit, self._source_dirty = _get_source_identity()
+        manifest = self._manifest("running")
+        try:
+            with self._manifest_path.open("x", encoding="utf-8") as output:
+                json.dump(manifest, output, indent=2)
+                output.write("\n")
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Another run already owns result directory: {self.result_dir}"
+            ) from exc
+        print(
+            "Progress files: manifest.json.partial (status), "
+            "summary.csv.partial (validated runs)",
+            flush=True,
+        )
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
+        if exc is not None:
+            self._write_manifest(
+                "failed",
+                error=(
+                    f"{exc_type.__name__}: {exc}"
+                    if exc_type is not None
+                    else str(exc)
+                ),
+            )
+            return False
+
+        expected_runs = sum(
+            experiment["configuration_count"] for experiment in self._experiments
+        )
+        if len(self._rows) != expected_runs:
+            error = (
+                f"Expected {expected_runs} validated runs, "
+                f"but recorded {len(self._rows)}"
+            )
+            self._write_manifest("failed", error=error)
+            raise BenchmarkRunError(error)
+
+        try:
+            self._validate_reference_summary()
+        except BenchmarkRunError as exc:
+            self._write_manifest("failed", error=str(exc))
+            raise
+
+        if self._rows or self._reference_rows:
+            self._write_summary(include_reference=True)
+            self._summary_path.replace(self.result_dir / "summary.csv")
+        self._write_manifest("completed")
+        self._manifest_path.replace(self.result_dir / "manifest.json")
+        final_files = (
+            "manifest.json, summary.csv"
+            if self._rows or self._reference_rows
+            else "manifest.json"
+        )
+        print(f"Figure completed: {self.result_dir.resolve()}")
+        if self._reference_rows:
+            systems = ", ".join(self._reference_systems)
+            row_label = "row" if len(self._reference_rows) == 1 else "rows"
+            print(
+                f"Included pre-measured reference results: {systems} "
+                f"({len(self._reference_rows)} {row_label})",
+            )
+        print(f"Final results: {final_files}", flush=True)
+        return False
+
+    def register_experiment(
+        self,
+        description: str,
+        configuration_count: int,
+        configuration_matrix: Dict[str, List[Any]],
+    ) -> None:
+        """Record one configuration sweep before its first benchmark starts."""
+        self._experiments.append(
+            {
+                "description": description,
+                "configuration_count": configuration_count,
+                "configuration_matrix": {
+                    name: list(values)
+                    for name, values in configuration_matrix.items()
+                },
+            }
+        )
+        self._write_manifest("running")
+
+    def record(
+        self,
+        sweep_dimensions: Dict[str, Any],
+        result: BenchmarkRunResult,
+    ) -> None:
+        """Persist one validated benchmark result in the aggregate summary."""
+        row: Dict[str, Any] = {
+            "system": result.system_name,
+        }
+        summary_dimensions: Dict[str, Any] = {}
+        for name, value in sweep_dimensions.items():
+            if name in self._summary_dimension_scales:
+                output_name, scale = self._summary_dimension_scales[name]
+                value = value * scale
+            else:
+                output_name = name
+            summary_dimensions[output_name] = _csv_value(value)
+        row.update(summary_dimensions)
+        row.update(
+            {
+                metric: result.metrics[metric]
+                for metric in self._SUMMARY_METRICS
+            }
+        )
+
+        self._rows.append(row)
+        for field in summary_dimensions:
+            if field not in self._sweep_fieldnames:
+                self._sweep_fieldnames.append(field)
+        self._write_summary()
+        self._write_manifest("running")
+
+    def _manifest(self, status: str, error: Optional[str] = None) -> Dict[str, Any]:
+        manifest: Dict[str, Any] = {
+            "schema_version": 3,
+            "status": status,
+            "description": self.description,
+            "invocation": shlex.join([sys.executable, *sys.argv]),
+            "source_commit": self._source_commit,
+            "source_dirty": self._source_dirty,
+            "started_at_utc": self._started_at_utc,
+            "completed_runs": len(self._rows),
+            "experiments": self._experiments,
+        }
+        if self._reference_summary_path is not None:
+            manifest["reference_results"] = [
+                {
+                    "systems": self._reference_systems,
+                    "path": self._reference_path_for_manifest(),
+                    "source": "measured on our RDMA cluster",
+                    "row_count": len(self._reference_rows),
+                }
+            ]
+        if status != "running":
+            manifest["finished_at_utc"] = _utc_now()
+        if error is not None:
+            manifest["error"] = error
+        return manifest
+
+    def _write_manifest(self, status: str, error: Optional[str] = None) -> None:
+        temporary_path = self._manifest_path.with_name(
+            f"{self._manifest_path.name}.tmp"
+        )
+        with temporary_path.open("w", encoding="utf-8") as output:
+            json.dump(self._manifest(status, error), output, indent=2)
+            output.write("\n")
+        temporary_path.replace(self._manifest_path)
+
+    def _load_reference_summary(self) -> None:
+        if self._reference_summary_path is None:
+            return
+
+        try:
+            with self._reference_summary_path.open(
+                encoding="utf-8", newline=""
+            ) as input_file:
+                reader = csv.DictReader(input_file)
+                fieldnames = list(reader.fieldnames or [])
+                rows = list(reader)
+        except FileNotFoundError:
+            self._reference_summary_path = None
+            return
+        except OSError as exc:
+            raise BenchmarkRunError(
+                f"Cannot read reference summary {self._reference_summary_path}: {exc}"
+            ) from exc
+
+        if not fieldnames or not rows:
+            raise BenchmarkRunError(
+                f"Reference summary has no header or rows: "
+                f"{self._reference_summary_path}"
+            )
+        self._reference_fieldnames = fieldnames
+        self._reference_rows = rows
+        self._reference_systems = sorted(
+            {
+                str(row.get("system", ""))
+                for row in self._reference_rows
+                if row.get("system")
+            }
+        )
+
+    def _validate_reference_summary(self) -> None:
+        if self._reference_summary_path is None:
+            return
+
+        expected_fieldnames = [
+            "system",
+            *self._sweep_fieldnames,
+            *self._SUMMARY_METRICS,
+        ]
+        if self._reference_fieldnames != expected_fieldnames:
+            raise BenchmarkRunError(
+                "Reference summary columns do not match the generated summary: "
+                f"expected {expected_fieldnames}, got {self._reference_fieldnames} "
+                f"in {self._reference_summary_path}"
+            )
+
+        key_fields = ["system", *self._sweep_fieldnames]
+        seen = set()
+        for row in [*self._rows, *self._reference_rows]:
+            key = tuple(str(row[field]) for field in key_fields)
+            if key in seen:
+                raise BenchmarkRunError(
+                    "Duplicate system/sweep row while merging reference results: "
+                    f"{key}"
+                )
+            seen.add(key)
+
+    def _reference_path_for_manifest(self) -> str:
+        if self._reference_summary_path is None:
+            return ""
+        project_root = _get_script_dir().parent.resolve()
+        reference_path = self._reference_summary_path.resolve()
+        try:
+            return reference_path.relative_to(project_root).as_posix()
+        except ValueError:
+            return str(reference_path)
+
+    def _write_summary(self, include_reference: bool = False) -> None:
+        temporary_path = self._summary_path.with_name(
+            f"{self._summary_path.name}.tmp"
+        )
+        fieldnames = [
+            "system",
+            *self._sweep_fieldnames,
+            *self._SUMMARY_METRICS,
+        ]
+        with temporary_path.open("w", encoding="utf-8", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(self._rows)
+            if include_reference:
+                writer.writerows(self._reference_rows)
+        temporary_path.replace(self._summary_path)
 
 
 def run_experiments(
@@ -23,7 +402,8 @@ def run_experiments(
     description: str = "",
     print_config_func: Callable[[Dict[str, Any], int, int], None] = None,  # type: ignore
     compact_mode: bool = False,
-    benchmark_name: str = ""
+    benchmark_name: str = "",
+    result_session: Optional[FigureResultSession] = None,
 ) -> None:
     """
     Run experiments for all configuration combinations.
@@ -35,6 +415,10 @@ def run_experiments(
         description: Optional description of the experiment set
         print_config_func: Optional function to print configuration details.
                           Takes (config_dict, current_idx, total_configs) as arguments.
+        result_session: Optional Figure result owner for validated AE runs. The
+                        complete matrix is stored in its manifest, while only
+                        parameters with multiple values are stored as summary
+                        dimensions.
     """
     # Calculate total number of configurations
     total_configs = 1
@@ -44,10 +428,19 @@ def run_experiments(
     if total_configs == 0:
         print(f"No configurations to run for {description}")
         return
+
+    if result_session is not None and not compact_mode:
+        raise ValueError("Figure result sessions require compact_mode=True")
+
+    if result_session is not None:
+        result_session.register_experiment(description, total_configs, configs)
     
     param_names = list(configs.keys())
     param_values = list(configs.values())
     varying_param_names = [name for name, options in configs.items() if len(options) > 1]
+    summary_param_names = [
+        name for name in varying_param_names if name != "protocol"
+    ]
     fixed_params = {name: options[0] for name, options in configs.items() if len(options) == 1}
 
     compact_printer: Optional[_CompactSummaryPrinter] = None
@@ -70,18 +463,44 @@ def run_experiments(
 
         if compact_mode:
             varying_dims = {name: config[name] for name in varying_param_names}
+            summary_dims = {name: config[name] for name in summary_param_names}
+            progress_names = []
+            if "protocol" in config:
+                progress_names.append("protocol")
+            progress_names.extend(
+                name for name in varying_param_names if name != "protocol"
+            )
+            progress_text = ", ".join(
+                f"{name}={_format_compact_dim_value(config[name])}"
+                for name in progress_names
+            )
+            progress_label = f"[{idx}/{total_configs}]"
+            print(
+                f"{progress_label} Starting: {progress_text or 'configuration'}",
+                flush=True,
+            )
+            configuration_started = time.monotonic()
 
             def compact_row_callback(
                 sub_dims: Dict[str, Any],
-                metrics: Optional[Dict[str, float]]
+                result: BenchmarkRunResult,
             ) -> None:
                 if compact_printer is not None:
-                    compact_printer.emit_row(varying_dims, sub_dims, metrics)
+                    compact_printer.emit_row(
+                        varying_dims,
+                        sub_dims,
+                        result.metrics,
+                        completion_indent=" " * (len(progress_label) + 1),
+                        elapsed_seconds=time.monotonic() - configuration_started,
+                    )
+                if result_session is not None:
+                    result_session.record(summary_dims, result)
 
             benchmark_func(
                 result_dir=result_dir,
                 compact_mode=True,
                 compact_row_callback=compact_row_callback,
+                atomic_output=result_session is not None,
                 **config
             )
             continue
@@ -103,7 +522,7 @@ def run_experiments(
 _NUMBER_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 
 
-CompactRowCallback = Callable[[Dict[str, Any], Optional[Dict[str, float]]], None]
+CompactRowCallback = Callable[[Dict[str, Any], BenchmarkRunResult], None]
 
 
 def _format_compact_dim_value(value: Any) -> str:
@@ -139,7 +558,9 @@ class _CompactSummaryPrinter:
         self,
         varying_dims: Dict[str, Any],
         sub_dims: Dict[str, Any],
-        metrics: Optional[Dict[str, float]]
+        metrics: Optional[Dict[str, float]],
+        completion_indent: str = "",
+        elapsed_seconds: Optional[float] = None,
     ) -> None:
         if self._sub_dim_names is None:
             self._sub_dim_names = list(sub_dims.keys())
@@ -158,14 +579,24 @@ class _CompactSummaryPrinter:
         row_values = [varying_dims[name] for name in self._varying_dim_names]
         row_values.extend(sub_dims.get(name, "") for name in self._sub_dim_names)
         row_key = "-".join(_format_compact_dim_value(value) for value in row_values)
-        throughput = _format_compact_metric_value(metrics["total_commit"])
+        throughput = _format_compact_metric_value(
+            metrics["throughput_txn_per_sec"]
+        )
         p50 = _format_compact_metric_value(metrics["p50_latency_us"])
         p99 = _format_compact_metric_value(metrics["p99_latency_us"])
 
-        if row_key:
-            print(f"{row_key} {throughput} {p50} {p99}")
-        else:
-            print(f"{throughput} {p50} {p99}")
+        result_text = (
+            f"{row_key} {throughput} {p50} {p99}"
+            if row_key
+            else f"{throughput} {p50} {p99}"
+        )
+        elapsed_text = (
+            f" in {elapsed_seconds:.1f}s" if elapsed_seconds is not None else ""
+        )
+        print(
+            f"{completion_indent}Completed{elapsed_text}: {result_text}",
+            flush=True,
+        )
 
 
 def _parse_global_stats_line(line: str) -> Optional[Dict[str, float]]:
@@ -180,7 +611,7 @@ def _parse_global_stats_line(line: str) -> Optional[Dict[str, float]]:
         return None
 
     return {
-        "total_commit": float(total_commit_match.group(1)),
+        "throughput_txn_per_sec": float(total_commit_match.group(1)),
         "p50_latency_us": float(p50_match.group(1)),
         "p99_latency_us": float(p99_match.group(1)),
     }
@@ -192,11 +623,7 @@ def _print_global_stats_summary(
     run_tag: str = ""
 ) -> None:
     """Print a concise global metrics summary for terminal output."""
-    # throughput_text = "N/A"
-    # if time_to_run and time_to_run > 0:
-    #     throughput = global_stats["total_commit"] / float(time_to_run)
-    #     throughput_text = f"{throughput:,.2f} txn/s"
-    throughput = global_stats["total_commit"]
+    throughput = global_stats["throughput_txn_per_sec"]
     throughput_text = f"{throughput:,.2f} txn/s"
 
     prefix = f"  [{run_tag}] " if run_tag else "  "
@@ -212,40 +639,130 @@ def _run_benchmark(
     script_path: Path,
     args: List,
     output_file: Path,
+    system_name: str,
     time_to_run: Optional[int] = None,
     run_tag: str = "",
-    print_summary: bool = True
-) -> Optional[Dict[str, float]]:
-    """Execute benchmark script, append output to file, and print key metrics."""
+    print_summary: bool = True,
+    atomic_output: bool = False,
+) -> BenchmarkRunResult:
+    """Execute one benchmark and return only a validated result."""
     cmd = [str(script_path)] + [str(arg) for arg in args]
+    command = shlex.join(cmd)
+    source_commit, source_dirty = _get_source_identity()
+    expected_build_mode = _expected_build_mode(system_name)
+    observed_build_modes = set()
     last_global_stats: Optional[Dict[str, float]] = None
+    started_at_utc = _utc_now()
+    partial_file = output_file.with_name(f"{output_file.name}.partial")
+    active_output = partial_file if atomic_output else output_file
 
-    with open(output_file, 'a') as f:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True
+    if atomic_output:
+        conflicts = [path for path in (output_file, partial_file) if path.exists()]
+        if conflicts:
+            raise FileExistsError(
+                "Benchmark output already exists: "
+                + ", ".join(str(path) for path in conflicts)
+            )
+
+    open_mode = "x" if atomic_output else "a"
+    try:
+        with active_output.open(open_mode, encoding="utf-8") as output:
+            output.write(f"[artifact] started_at_utc: {started_at_utc}\n")
+            output.write(f"[artifact] source_commit: {source_commit}\n")
+            output.write(f"[artifact] source_dirty: {str(source_dirty).lower()}\n")
+            output.write(f"[artifact] system: {system_name}\n")
+            output.write(f"[artifact] expected_build_mode: {expected_build_mode}\n")
+            output.write(f"[artifact] command: {command}\n")
+            output.flush()
+
+            with subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ) as process:
+                if process.stdout is not None:
+                    for line in process.stdout:
+                        output.write(line)
+                        if "Build mode:" in line:
+                            build_mode_match = re.search(
+                                r"Build mode:\s*(HCC|NHCC)\b", line
+                            )
+                            if build_mode_match is not None:
+                                observed_build_modes.add(build_mode_match.group(1))
+                        parsed = _parse_global_stats_line(line)
+                        if parsed is not None:
+                            last_global_stats = parsed
+                return_code = process.wait()
+            finished_at_utc = _utc_now()
+
+            validation_errors = []
+            if return_code != 0:
+                validation_errors.append(
+                    f"benchmark process exited with code {return_code}"
+                )
+            if last_global_stats is None:
+                validation_errors.append("Global Stats not found or invalid")
+            if observed_build_modes != {expected_build_mode}:
+                observed_text = (
+                    ",".join(sorted(observed_build_modes))
+                    if observed_build_modes
+                    else "missing"
+                )
+                validation_errors.append(
+                    "build mode mismatch: "
+                    f"expected {expected_build_mode}, observed {observed_text}"
+                )
+
+            status = "failed" if validation_errors else "completed"
+            output.write(f"[artifact] finished_at_utc: {finished_at_utc}\n")
+            output.write(f"[artifact] exit_code: {return_code}\n")
+            output.write(
+                "[artifact] observed_build_mode: "
+                + (
+                    ",".join(sorted(observed_build_modes))
+                    if observed_build_modes
+                    else "missing"
+                )
+                + "\n"
+            )
+            output.write(f"[artifact] status: {status}\n")
+            if validation_errors:
+                output.write(
+                    f"[artifact] error: {'; '.join(validation_errors)}\n"
+                )
+    except OSError as exc:
+        raise BenchmarkRunError(
+            f"Failed to execute benchmark command {command}: {exc}"
+        ) from exc
+
+    if validation_errors:
+        raise BenchmarkRunError(
+            f"Benchmark validation failed for {output_file}: "
+            + "; ".join(validation_errors)
         )
-        if process.stdout is not None:
-            for line in process.stdout:
-                f.write(line)
-                parsed = _parse_global_stats_line(line)
-                if parsed is not None:
-                    last_global_stats = parsed
-        return_code = process.wait()
-
-    if return_code != 0:
-        print(f"  [warning] Benchmark process exited with code {return_code}.")
 
     if last_global_stats is None:
-        prefix = f" [{run_tag}]" if run_tag else ""
-        print(f"  [warning]{prefix} Global Stats not found in this run.")
-        return None
+        raise AssertionError("Validated benchmark result is missing Global Stats")
 
+    if atomic_output:
+        partial_file.replace(output_file)
+
+    result = BenchmarkRunResult(
+        metrics=last_global_stats,
+        command=command,
+        started_at_utc=started_at_utc,
+        finished_at_utc=finished_at_utc,
+        source_commit=source_commit,
+        source_dirty=source_dirty,
+        system_name=system_name,
+        expected_build_mode=expected_build_mode,
+        observed_build_mode=next(iter(observed_build_modes)),
+        output_file=output_file,
+    )
     if print_summary:
-        _print_global_stats_summary(last_global_stats, time_to_run, run_tag)
-    return last_global_stats
+        _print_global_stats_summary(result.metrics, time_to_run, run_tag)
+    return result
 
 
 def _prepare_output(result_dir: str, filename: str) -> Path:
@@ -276,13 +793,15 @@ def run_remote_txn_overhead_tpcc(
     time_to_warmup: int,
     cross_warehouse_pair: Tuple[int, int],
     compact_mode: bool = False,
-    compact_row_callback: Optional[CompactRowCallback] = None
+    compact_row_callback: Optional[CompactRowCallback] = None,
+    atomic_output: bool = False,
 ) -> None:
     """
-    Run TPCC with explicit NewOrder and Payment cross-warehouse probabilities.
+    Run TPCC with explicit NewOrder and Payment remote-access probabilities.
 
-    cross_warehouse_pair is ordered as (NewOrder, Payment). The standard mixed
-    transaction workload is used for all configurations.
+    cross_warehouse_pair is ordered as (NewOrder per-Order-Line probability,
+    Payment per-transaction probability). The standard mixed transaction
+    workload is used for all configurations.
     """
     if len(cross_warehouse_pair) != 2:
         raise ValueError(
@@ -325,9 +844,11 @@ def run_remote_txn_overhead_tpcc(
         run_script,
         args,
         result_file,
+        system_name=protocol,
         time_to_run=time_to_run,
         run_tag=run_tag,
-        print_summary=not compact_mode
+        print_summary=not compact_mode,
+        atomic_output=atomic_output,
     )
     if compact_row_callback is not None:
         compact_row_callback({}, stats)
@@ -359,7 +880,8 @@ def run_remote_txn_overhead_ycsb(
     global_key_space: bool = True,
     cross_ratio: int = 0,
     compact_mode: bool = False,
-    compact_row_callback: Optional[CompactRowCallback] = None
+    compact_row_callback: Optional[CompactRowCallback] = None,
+    atomic_output: bool = False,
 ) -> None:
     """
     Run YCSB with explicit global or partitioned key-space sampling.
@@ -405,9 +927,11 @@ def run_remote_txn_overhead_ycsb(
         run_script,
         args,
         result_file,
+        system_name=protocol,
         time_to_run=time_to_run,
         run_tag=run_tag,
-        print_summary=not compact_mode
+        print_summary=not compact_mode,
+        atomic_output=atomic_output,
     )
     if compact_row_callback is not None:
         compact_row_callback({"key_space": key_space}, stats)
@@ -436,7 +960,8 @@ def run_remote_txn_overhead_smallbank(
     global_key_space: bool = True,
     cross_ratio: int = 0,
     compact_mode: bool = False,
-    compact_row_callback: Optional[CompactRowCallback] = None
+    compact_row_callback: Optional[CompactRowCallback] = None,
+    atomic_output: bool = False,
 ) -> None:
     """
     Run SmallBank with explicit global or partitioned account sampling.
@@ -481,86 +1006,14 @@ def run_remote_txn_overhead_smallbank(
         run_script,
         args,
         result_file,
+        system_name=protocol,
         time_to_run=time_to_run,
         run_tag=run_tag,
-        print_summary=not compact_mode
+        print_summary=not compact_mode,
+        atomic_output=atomic_output,
     )
     if compact_row_callback is not None:
         compact_row_callback({"key_space": key_space}, stats)
-
-
-def run_remote_txn_overhead_tatp(
-    result_dir: str,
-    protocol: str,
-    host_num: int,
-    worker_num: int,
-    keys: int,
-    zipf_theta: float,
-    use_cxl_trans: int,
-    use_output_thread: int,
-    migration_policy: str,
-    when_to_move_out: int,
-    max_migrated_rows_size: int,
-    enable_scc: int,
-    scc_mechanism: str,
-    pre_migrate: str,
-    logging_type: str,
-    wal_group_commit_time: int,
-    model_cxl_search_overhead: int,
-    time_to_run: int,
-    time_to_warmup: int,
-    dist_txn_only: bool = False
-) -> None:
-    """
-    Run TATP benchmark with varying cross-partition transaction ratios.
-    Tests with cross-partition ratios from 0% to 100% in 10% increments.
-    
-    TATP Standard Transaction Mix (all transactions are single-partition by default):
-    - GetSubscriberData: 35% (read-only)
-    - GetAccessData: 35% (read-only)
-    - GetNewDestination: 10% (read-only)
-    - UpdateLocation: 14% (read-write)
-    - UpdateSubscriberData: 2% (read-write)
-    - InsertCallForwarding: 2% (read-write)
-    - DeleteCallForwarding: 2% (read-write)
-    
-    Args:
-        dist_txn_only: If True, only run with 100% cross-partition transactions.
-    """
-    dist_str = "-distonly" if dist_txn_only else ""
-    filename = (
-        f"tatp-{protocol}-{host_num}-{worker_num}-{keys}-{zipf_theta}-"
-        f"{use_cxl_trans}-{use_output_thread}-{migration_policy}-{when_to_move_out}-"
-        f"{max_migrated_rows_size}-{enable_scc}-{scc_mechanism}-{pre_migrate}-"
-        f"{logging_type}-{wal_group_commit_time}-{model_cxl_search_overhead}{dist_str}.txt"
-    )
-    
-    result_file = _prepare_output(result_dir, filename)
-    run_script = _get_script_dir() / "run.sh"
-    
-    # Determine cross-partition ratios to test
-    if dist_txn_only:
-        # Only distributed transactions (100% cross-partition)
-        cross_ratios = [100]
-    else:
-        # Mixed local and distributed transactions
-        cross_ratios = range(10, 101, 10)
-    
-    for cross_ratio in cross_ratios:
-        args = [
-            "TATP", protocol, host_num, worker_num, keys, zipf_theta,
-            cross_ratio, use_cxl_trans, use_output_thread, 1, migration_policy,
-            when_to_move_out, max_migrated_rows_size, enable_scc, scc_mechanism,
-            pre_migrate if cross_ratio > 0 else "None", time_to_run, time_to_warmup,
-            logging_type, wal_group_commit_time, model_cxl_search_overhead, 0
-        ]
-        _run_benchmark(
-            run_script,
-            args,
-            result_file,
-            time_to_run=time_to_run,
-            run_tag=f"cross_ratio={cross_ratio}%"
-        )
 
 
 def run_tpcc_single(
@@ -613,8 +1066,9 @@ def run_tpcc_single(
         run_script,
         args,
         result_file,
+        system_name=protocol,
         time_to_run=time_to_run,
-        run_tag=run_tag
+        run_tag=run_tag,
     )
 
 
@@ -685,8 +1139,9 @@ def run_ycsb_single(
         run_script,
         args,
         result_file,
+        system_name=protocol,
         time_to_run=time_to_run,
-        run_tag=run_tag
+        run_tag=run_tag,
     )
 
 

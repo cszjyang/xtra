@@ -75,17 +75,6 @@ class MigrationManager {
   virtual bool delete_specific_row_and_move_out(ITable *table, const void *key,
                                                 bool is_delete_local) = 0;
 
-  migration_result move_row_in_and_evict_if_needed(
-      ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row,
-      bool inc_ref_cnt) {
-    migration_result result = move_row_in(table, key, row, inc_ref_cnt);
-    if (result == migration_result::SUCCESS &&
-        when_to_move_out == MigrationManager::OnDemand) {
-      move_row_out(table->partitionID());
-    }
-    return result;
-  }
-
   // user-provided functions
   std::function<migration_result(ITable *, const void *,
                                  const std::tuple<std::atomic<uint64_t> *, void *> &,

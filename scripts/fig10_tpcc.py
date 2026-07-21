@@ -4,7 +4,7 @@
 import sys
 from pathlib import Path
 
-from common import run_experiments, run_remote_txn_overhead_tpcc
+from common import FigureResultSession, run_experiments, run_remote_txn_overhead_tpcc
 
 
 MIB = 1024 * 1024
@@ -28,7 +28,11 @@ def main() -> None:
         "host_num": [1, 2, 4, 6, 8],
         "worker_num": [3],
         "partition_num_per_host": [30],
-        "cross_warehouse_pair": [(60, 90)],
+        # Following TPC-C, NewOrder chooses a remote supply warehouse per
+        # Order Line. With 5--15 Order Lines per transaction, 9% is
+        # approximately 60% at the transaction level. Payment uses a
+        # per-transaction probability.
+        "cross_warehouse_pair": [(9, 90)],
         "use_cxl_trans": [1],
         "use_output_thread": [0],
         "migration_policy": ["Clock"],
@@ -44,14 +48,17 @@ def main() -> None:
         "time_to_warmup": [10],
     }
 
-    run_experiments(
-        str(result_dir),
-        configs,
-        run_remote_txn_overhead_tpcc,
-        "Figure 10(c): TPC-C host scalability",
-        compact_mode=True,
-        benchmark_name="tpcc",
-    )
+    description = "Figure 10(c): TPC-C host scalability"
+    with FigureResultSession(result_dir, description) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_tpcc,
+            description,
+            compact_mode=True,
+            benchmark_name="tpcc",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

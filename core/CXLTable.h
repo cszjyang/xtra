@@ -7,8 +7,9 @@
 #include <boost/interprocess/offset_ptr.hpp>
 
 #include "common/CCHashTable.h"
+#include "common/Version.h"
 #include "common/btree_olc_cxl/BTreeOLC_CXL.h"
-#include "common/btree_olc_cxl_hcctable/BTreeOLC_CXL.h"
+#include "common/btree_olc_nhcc/BTreeOLC_CXL.h"
 
 namespace star {
 
@@ -36,12 +37,16 @@ class CXLTableBase {
   // OCC scan: provides leaf node info (pointer and version) for phantom detection
   // The processor receives: key, row, is_last_tuple, leaf_node_ptr, leaf_version
   // leaf_node_ptr and leaf_version should be recorded for validation phase
-  virtual void scanOCC(const void *min_key,
-                       std::function<bool(const void *, void *, bool, void *, uint64_t)> scan_processor) {
+  virtual void scanOCC(
+      const void *min_key,
+      std::function<bool(const void *, void *, bool, void *, uint64_t)> scan_processor,
+      const std::function<void(void *, uint64_t)> &gap_leaf_observer = {}) {
+    (void)gap_leaf_observer;
     CHECK(0);
   }
 
-  virtual bool insert(const void *key, void *row, bool is_placeholder = false) = 0;
+  virtual bool insert(const void *key, void *row, bool is_placeholder = false,
+                      LeafVersionChange *leaf_version_change = nullptr) = 0;
 
   // Insert without write locks - for single-threaded initialization only
   // Default implementation falls back to regular insert
@@ -100,6 +105,8 @@ class CXLTableBase {
 
   virtual std::size_t partitionID() = 0;
 
+  virtual void refresh_index_root() {}
+
   std::size_t key_size() const { return key_size_; }
 
   std::size_t value_size() const { return value_size_; }
@@ -136,7 +143,8 @@ class CXLTableHashMap : public CXLTableBase {
     CHECK(0);
   }
 
-  virtual bool insert(const void *key, void *row, bool is_placeholder = false) override {
+  virtual bool insert(const void *key, void *row, bool is_placeholder = false,
+                      LeafVersionChange * = nullptr) override {
     CHECK(is_placeholder == false);
     const auto &k = *static_cast<const KeyType *>(key);
     return cxl_hashtable_->insert(k.get_plain_key(), reinterpret_cast<char *>(row));
@@ -244,8 +252,11 @@ class CXLTableBTreeOLC : public CXLTableBase {
   }
 
   // OCC scan with leaf node version tracking for phantom detection
-  virtual void scanOCC(const void *min_key,
-                       std::function<bool(const void *, void *, bool, void *, uint64_t)> scan_processor) override {
+  virtual void scanOCC(
+      const void *min_key,
+      std::function<bool(const void *, void *, bool, void *, uint64_t)> scan_processor,
+      const std::function<void(void *, uint64_t)> &gap_leaf_observer = {}) override {
+    (void)gap_leaf_observer;
     const auto &min_k = *static_cast<const KeyType *>(min_key);
 
     auto processor = [&](const KeyType &key, BTreeOLCValue &value, bool is_last_tuple,
@@ -258,7 +269,8 @@ class CXLTableBTreeOLC : public CXLTableBase {
     cxl_btree_->scanOCC(min_k, processor);
   }
 
-  virtual bool insert(const void *key, void *row, bool is_placeholder = false) override {
+  virtual bool insert(const void *key, void *row, bool is_placeholder = false,
+                      LeafVersionChange * = nullptr) override {
     const auto &k = *static_cast<const KeyType *>(key);
 
     BTreeOLCValue value;
@@ -305,9 +317,9 @@ class CXLTableBTreeOLC : public CXLTableBase {
   std::size_t partitionID_;
 };
 
-// CXLTableBTreeOLC_HCCTable using btreeolc_cxl_hcctable (for XTRA protocol)
+// XTRA CXL table backed by BTreeOLC nodes in NHCC memory.
 template <class KeyType, class KeyComparator>
-class CXLTableBTreeOLC_HCCTable : public CXLTableBase {
+class CXLTableBTreeOLC_NHCC : public CXLTableBase {
  public:
   static constexpr uint64_t update_threshold = 1024;
   static constexpr uint64_t leaf_page_size = 4096;
@@ -343,13 +355,13 @@ class CXLTableBTreeOLC_HCCTable : public CXLTableBase {
   };
 
   using CXLBTree =
-      btreeolc_cxl_hcctable::BPlusTree<KeyType, BTreeOLCValue, KeyComparator, BTreeOLCValueComparator,
-                                       update_threshold, leaf_page_size, inner_page_size>;
+      btreeolc_nhcc::BPlusTree<KeyType, BTreeOLCValue, KeyComparator, BTreeOLCValueComparator,
+                               update_threshold, leaf_page_size, inner_page_size>;
 
-  virtual ~CXLTableBTreeOLC_HCCTable() override = default;
+  virtual ~CXLTableBTreeOLC_NHCC() override = default;
 
-  CXLTableBTreeOLC_HCCTable(CXLBTree *cxl_btree, std::size_t tableID, std::size_t partitionID,
-                            std::size_t key_size, std::size_t value_size)
+  CXLTableBTreeOLC_NHCC(CXLBTree *cxl_btree, std::size_t tableID, std::size_t partitionID,
+                        std::size_t key_size, std::size_t value_size)
       : CXLTableBase(key_size, value_size),
         cxl_btree_(cxl_btree),
         tableID_(tableID),
@@ -392,8 +404,10 @@ class CXLTableBTreeOLC_HCCTable : public CXLTableBase {
   }
 
   // OCC scan with leaf node version tracking for phantom detection
-  virtual void scanOCC(const void *min_key,
-                       std::function<bool(const void *, void *, bool, void *, uint64_t)> scan_processor) override {
+  virtual void scanOCC(
+      const void *min_key,
+      std::function<bool(const void *, void *, bool, void *, uint64_t)> scan_processor,
+      const std::function<void(void *, uint64_t)> &gap_leaf_observer = {}) override {
     const auto &min_k = *static_cast<const KeyType *>(min_key);
 
     auto processor = [&](const KeyType &key, BTreeOLCValue &value, bool is_last_tuple,
@@ -403,10 +417,11 @@ class CXLTableBTreeOLC_HCCTable : public CXLTableBase {
       return should_end;
     };
 
-    cxl_btree_->scanOCC(min_k, processor);
+    cxl_btree_->scanOCC(min_k, processor, gap_leaf_observer);
   }
 
-  virtual bool insert(const void *key, void *row, bool is_placeholder = false) override {
+  virtual bool insert(const void *key, void *row, bool is_placeholder = false,
+                      LeafVersionChange *leaf_version_change = nullptr) override {
     const auto &k = *static_cast<const KeyType *>(key);
 
     BTreeOLCValue value;
@@ -416,7 +431,7 @@ class CXLTableBTreeOLC_HCCTable : public CXLTableBase {
     // else
     //   value.is_valid.store(true);
 
-    bool success = cxl_btree_->insert(k, value);
+    bool success = cxl_btree_->insert(k, value, leaf_version_change);
     return success;
   }
 
@@ -613,6 +628,8 @@ class CXLTableBTreeOLC_HCCTable : public CXLTableBase {
   virtual std::size_t tableID() override { return tableID_; }
 
   virtual std::size_t partitionID() override { return partitionID_; }
+
+  void refresh_index_root() override { cxl_btree_->refreshRoot(); }
 
  private:
   CXLBTree *cxl_btree_;

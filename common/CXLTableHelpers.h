@@ -1,6 +1,6 @@
 //
 // Common helper functions for CXL table creation and retrieval
-// Used by all benchmarks (TPCC, YCSB, SmallBank, TATP)
+// Used by all benchmarks (TPCC, YCSB, and SmallBank)
 //
 
 #pragma once
@@ -82,8 +82,8 @@ void create_cxl_btree_table(
   cxl_tbl_vec.resize(partitionNum);
 
   if (context.protocol == "XTRA") {
-    using BTreeType = typename CXLTableBTreeOLC_HCCTable<KeyType, KeyComparator>::CXLBTree;
-    using TableType = CXLTableBTreeOLC_HCCTable<KeyType, KeyComparator>;
+    using BTreeType = typename CXLTableBTreeOLC_NHCC<KeyType, KeyComparator>::CXLBTree;
+    using TableType = CXLTableBTreeOLC_NHCC<KeyType, KeyComparator>;
 
     auto btree_tables = reinterpret_cast<BTreeType *>(
         cxl_memory.cxlalloc_malloc_wrapper(
@@ -98,8 +98,7 @@ void create_cxl_btree_table(
     }
 
     if (benchmark_name) {
-      LOG(INFO) << benchmark_name
-                << " using CXLTableBTreeOLC_HCCTable (btreeolc_cxl_hcctable) for protocol: "
+      LOG(INFO) << benchmark_name << " using CXLTableBTreeOLC_NHCC for protocol: "
                 << context.protocol;
     }
   } else {
@@ -143,8 +142,8 @@ void retrieve_cxl_btree_table(
   cxl_tbl_vec.resize(partitionNum);
 
   if (context.protocol == "XTRA") {
-    using BTreeType = typename CXLTableBTreeOLC_HCCTable<KeyType, KeyComparator>::CXLBTree;
-    using TableType = CXLTableBTreeOLC_HCCTable<KeyType, KeyComparator>;
+    using BTreeType = typename CXLTableBTreeOLC_NHCC<KeyType, KeyComparator>::CXLBTree;
+    using TableType = CXLTableBTreeOLC_NHCC<KeyType, KeyComparator>;
 
     for (int i = 0; i < partitionNum; i++) {
       auto cxl_table = reinterpret_cast<BTreeType *>(
@@ -153,8 +152,7 @@ void retrieve_cxl_btree_table(
     }
 
     if (benchmark_name) {
-      LOG(INFO) << benchmark_name
-                << " using CXLTableBTreeOLC_HCCTable (btreeolc_cxl_hcctable) for protocol: "
+      LOG(INFO) << benchmark_name << " using CXLTableBTreeOLC_NHCC for protocol: "
                 << context.protocol;
     }
   } else {

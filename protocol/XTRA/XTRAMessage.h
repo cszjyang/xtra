@@ -93,7 +93,6 @@ class XTRAMessageHandler {
 
   static void data_move_out_hint_handler(MessagePiece inputPiece, Message &responseMessage,
                                          ITable &table, Transaction *txn) {
-    // migration_manager->move_row_out(table.partitionID());
     CHECK(0);
   }
 
@@ -123,28 +122,19 @@ class XTRAMessageHandler {
   }
 
  public:
-  // Register message handlers for both requests (server role) and responses (client role).
-  // Note: Each node can act as both client and server simultaneously to avoid deadlock.
   static std::vector<std::function<void(MessagePiece, Message &, ITable &, Transaction *)>>
   get_message_handlers() {
     std::vector<std::function<void(MessagePiece, Message &, ITable &, Transaction *)>> v;
     v.resize(static_cast<int>(ControlMessage::NFIELDS));
 
-    // Data migration handlers (execution phase)
-    v.push_back(data_migration_request_handler);            // Server: migrate row to CXL
-    v.push_back(data_migration_response_handler);           // Client: lock and read migrated row
-    v.push_back(data_migration_request_for_scan_handler);   // Server: migrate scan range to CXL
-    v.push_back(data_migration_response_for_scan_handler);  // Client: lock scan results
-
-    // Commit coordination handlers
-    v.push_back(data_move_out_hint_handler);      // Hint to move out cold data
-    v.push_back(remote_insert_request_handler);   // Server: create invalid placeholder
-    v.push_back(remote_insert_response_handler);  // Client: mark placeholder as valid
-    v.push_back(remote_delete_request_handler);   // Server: physically delete row
-
-    // Replication is not supported in this protocol
-    // v.push_back(replication_request_handler);
-    // v.push_back(replication_response_handler);
+    v.push_back(data_migration_request_handler);
+    v.push_back(data_migration_response_handler);
+    v.push_back(data_migration_request_for_scan_handler);
+    v.push_back(data_migration_response_for_scan_handler);
+    v.push_back(data_move_out_hint_handler);
+    v.push_back(remote_insert_request_handler);
+    v.push_back(remote_insert_response_handler);
+    v.push_back(remote_delete_request_handler);
     return v;
   }
 };

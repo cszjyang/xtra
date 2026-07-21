@@ -4,7 +4,12 @@
 import sys
 from pathlib import Path
 
-from common import run_experiments, run_remote_txn_overhead_ycsb
+from common import (
+    FigureResultSession,
+    motor_reference_summary,
+    run_experiments,
+    run_remote_txn_overhead_ycsb,
+)
 
 
 MIB = 1024 * 1024
@@ -49,14 +54,21 @@ def main() -> None:
         "time_to_warmup": [10],
     }
 
-    run_experiments(
-        str(result_dir),
-        configs,
-        run_remote_txn_overhead_ycsb,
-        "Figure 9(a): YCSB transaction length",
-        compact_mode=True,
-        benchmark_name="ycsb",
-    )
+    description = "Figure 9(a): YCSB transaction length"
+    with FigureResultSession(
+        result_dir,
+        description,
+        reference_summary=motor_reference_summary("fig9", "ycsb"),
+    ) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_ycsb,
+            description,
+            compact_mode=True,
+            benchmark_name="ycsb",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

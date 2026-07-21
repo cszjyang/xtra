@@ -10,6 +10,7 @@
 #include "common/Encoder.h"
 #include "common/HashMap.h"
 #include "common/StringPiece.h"
+#include "common/Version.h"
 #include "common/btree_olc/BTreeOLC.h"
 
 static thread_local uint64_t tid = std::numeric_limits<uint64_t>::max();
@@ -41,7 +42,7 @@ class ITable {
     void *data{nullptr};
     uint32_t row_size;
     uint16_t key_size;
-    bool locked{false};   // Whether write lock was acquired during validation
+    bool locked{false};   // Whether this row owns a write lock that must be released
     uint64_t version{0};  // OCC version for phantom detection
   };
 
@@ -69,7 +70,9 @@ class ITable {
   // Default implementation falls back to regular scan (no leaf info)
   virtual void scanOCC(
       const void *min_key,
-      std::function<bool(const void *, MetaDataType *, void *, bool, void *, uint64_t)> scan_processor) {
+      std::function<bool(const void *, MetaDataType *, void *, bool, void *, uint64_t)> scan_processor,
+      const std::function<void(void *, uint64_t)> &gap_leaf_observer = {}) {
+    (void)gap_leaf_observer;
     // Default: delegate to regular scan without leaf info
     auto wrapper = [&](const void *key, MetaDataType *meta, void *data, bool is_last) -> bool {
       return scan_processor(key, meta, data, is_last, nullptr, 0);
@@ -77,7 +80,8 @@ class ITable {
     scan(min_key, wrapper);
   }
 
-  virtual bool insert(const void *key, const void *value, bool is_placeholder = false) = 0;
+  virtual bool insert(const void *key, const void *value, bool is_placeholder = false,
+                      LeafVersionChange *leaf_version_change = nullptr) = 0;
 
   virtual bool insert_lock_next_key(
       const void *key, const void *value,
@@ -237,7 +241,8 @@ class TableHashMap : public ITable {
     CHECK(0);
   }
 
-  bool insert(const void *key, const void *value, bool is_placeholder = false) override {
+  bool insert(const void *key, const void *value, bool is_placeholder = false,
+              LeafVersionChange * = nullptr) override {
     // hash table does not handle concurrent inserts, so it will always succeed
     tid_check();
     const auto &k = *static_cast<const KeyType *>(key);
@@ -516,7 +521,8 @@ class TableBTreeOLC : public ITable {
   // OCC scan with leaf node version tracking for phantom detection
   void scanOCC(
       const void *min_key,
-      std::function<bool(const void *, MetaDataType *, void *, bool, void *, uint64_t)> scan_processor) override {
+      std::function<bool(const void *, MetaDataType *, void *, bool, void *, uint64_t)> scan_processor,
+      const std::function<void(void *, uint64_t)> &gap_leaf_observer = {}) override {
     tid_check();
     const auto &min_k = *static_cast<const KeyType *>(min_key);
 
@@ -537,11 +543,12 @@ class TableBTreeOLC : public ITable {
       // }
     };
 
-    btree.scanOCC(min_k, processor);
+    btree.scanOCC(min_k, processor, gap_leaf_observer);
   }
 
   // used by other baselines
-  bool insert(const void *key, const void *value, bool is_placeholder = false) override {
+  bool insert(const void *key, const void *value, bool is_placeholder = false,
+              LeafVersionChange *leaf_version_change = nullptr) override {
     tid_check();
     const auto &k = *static_cast<const KeyType *>(key);
     const auto &v = *static_cast<const ValueType *>(value);
@@ -559,7 +566,7 @@ class TableBTreeOLC : public ITable {
     btree_value.row = row;
 
     // insert BTreeOLCValue to BTreeOLC
-    bool success = btree.insert(k, btree_value);
+    bool success = btree.insert(k, btree_value, leaf_version_change);
     return success;
   }
 
@@ -899,7 +906,8 @@ class HStoreTable : public ITable {
     CHECK(0);
   }
 
-  bool insert(const void *key, const void *value, bool is_placeholder = false) override {
+  bool insert(const void *key, const void *value, bool is_placeholder = false,
+              LeafVersionChange * = nullptr) override {
     const auto &k = *static_cast<const KeyType *>(key);
     const auto &v = *static_cast<const ValueType *>(value);
     bool ok = map_.contains(k);
@@ -1044,7 +1052,8 @@ class HStoreCOWTable : public ITable {
     CHECK(0);
   }
 
-  bool insert(const void *key, const void *value, bool is_placeholder = false) override {
+  bool insert(const void *key, const void *value, bool is_placeholder = false,
+              LeafVersionChange * = nullptr) override {
     const auto &k = *static_cast<const KeyType *>(key);
     const auto &v = *static_cast<const ValueType *>(value);
     bool ok = map_.contains(k);

@@ -136,10 +136,6 @@ class XTRATransaction {
   std::size_t commit_prepare_time_us = 0;
   std::size_t commit_persistence_time_us = 0;
   std::size_t commit_replication_time_us = 0;
-
-  // pendingResponses blocking statistics
-  std::size_t pending_response_rounds = 0;  // Number of times blocked by pendingResponses
-  std::size_t total_pending_responses = 0;  // Total pendingResponses across all rounds
   virtual void record_commit_replication_time(uint64_t us) { commit_replication_time_us += us; }
 
   virtual size_t get_commit_replication_time() { return commit_replication_time_us; }
@@ -177,10 +173,6 @@ class XTRATransaction {
 
   // Perfect hit is not tracked for XTRA, always returns false
   virtual bool is_perfect_hit() { return false; }
-
-  virtual size_t get_pending_response_rounds() { return pending_response_rounds; }
-
-  virtual size_t get_total_pending_responses() { return total_pending_responses; }
 
   virtual void deserialize_lock_status(Decoder &dec) {}
 
@@ -438,53 +430,9 @@ class XTRATransaction {
       scanSet[i].set_processed();
     }
 
-    // OCC does not execute insert and delete requests here, but in the commit phase
-    // // processing insert requests
-    // for (int i = int(insertSet.size()) - 1; i >= 0; i--) {
-    //   // early return
-    //   if (insertSet[i].get_processed() == true) {
-    //     break;
-    //   }
-
-    //   bool success = insert_request_handler(insertSet[i]);
-    //   if (success == false) {
-    //     this->abort_insert = true;
-    //     goto process_net_req_and_ret;
-    //   }
-    //   insertSet[i].set_processed();
-    // }
-
-    // // processing delete requests
-    // for (int i = int(deleteSet.size()) - 1; i >= 0; i--) {
-    //   // early return
-    //   if (deleteSet[i].get_processed() == true) {
-    //     break;
-    //   }
-
-    //   bool success = delete_request_handler(deleteSet[i]);
-    //   if (success == false) {
-    //     this->abort_delete = true;
-    //     goto process_net_req_and_ret;
-    //   }
-    //   deleteSet[i].set_processed();
-    // }
+    // Inserts and deletes are applied during the commit phase.
 
   process_net_req_and_ret:
-    // // problem: waiting for remote responses while holding local locks
-    // t_local_work.end();
-    // if (pendingResponses > 0) {
-    //   // Record pendingResponses blocking statistics
-    //   pending_response_rounds++;
-    //   total_pending_responses += pendingResponses;
-
-    //   ScopedTimer t_remote_work([&, this](uint64_t us) { this->record_remote_work_time(us); });
-    //   message_flusher();
-    //   while (pendingResponses > 0) {
-    //     process_incoming_messages();
-    //   }
-    // }
-
-    // we may decide to abort after processing some messages
     return should_abort();
   }
 
@@ -528,13 +476,15 @@ class XTRATransaction {
            scanSet.empty() && insertSet.empty();
   }
 
-  // Record leaf node version for OCC phantom detection
-  // If the leaf is already recorded, skip (keep the first/earliest version)
+  // Record leaf node version for OCC phantom detection.
+  // Keep the earliest observation when a leaf is visited more than once. Any
+  // intervening modification then causes final validation to retry rather than
+  // silently replacing the transaction's original observation.
   // is_cxl: true for CXL table leaf nodes, false for local table leaf nodes
-  void record_leaf_node_version(void *leaf_ptr, uint64_t version, bool is_cxl = true) {
+  void record_leaf_node_version(void *leaf_ptr, uint64_t version, bool is_cxl) {
     // Check for duplicates (linear search is efficient for small vectors)
     for (const auto &entry : leafNodeVersions) {
-      if (entry.leaf_ptr() == leaf_ptr) {
+      if (entry.leaf_ptr() == leaf_ptr && entry.is_cxl() == is_cxl) {
         return;  // Already recorded, skip
       }
     }

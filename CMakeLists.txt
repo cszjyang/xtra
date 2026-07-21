@@ -118,15 +118,10 @@ target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlal
 add_executable(bench_smallbank bench_smallbank.cpp)
 target_link_libraries(bench_smallbank misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} Folly::folly)
 
-# TATP benchmark
-add_executable(bench_tatp bench_tatp.cpp)
-target_link_libraries(bench_tatp misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} Folly::folly)
-
 set(XTRA_BENCHMARK_TARGETS
     bench_ycsb
     bench_tpcc
     bench_smallbank
-    bench_tatp
 )
 
 if(ENABLE_LAMPORT_FAST)

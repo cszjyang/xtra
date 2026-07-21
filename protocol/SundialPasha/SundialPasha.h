@@ -721,17 +721,13 @@ class SundialPasha {
 
   void sync_messages(TransactionType &txn, bool wait_response = true) {
     txn.message_flusher();
-    if (wait_response) {
-      if (txn.pendingResponses > 0) {
-        // Record pendingResponses blocking statistics
-        txn.pending_response_rounds++;
-        txn.total_pending_responses += txn.pendingResponses;
+    if (!wait_response || txn.pendingResponses == 0) {
+      return;
+    }
 
-        ScopedTimer t_remote_work([&txn](uint64_t us) { txn.record_remote_work_time(us); });
-        while (txn.pendingResponses > 0) {
-          txn.process_incoming_messages();
-        }
-      }
+    ScopedTimer t_remote_work([&txn](uint64_t us) { txn.record_remote_work_time(us); });
+    while (txn.pendingResponses > 0) {
+      txn.process_incoming_messages();
     }
   }
 

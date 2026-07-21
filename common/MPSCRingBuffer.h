@@ -174,8 +174,8 @@ class MPSCRingBuffer {
       _mm_clflushopt((void *)ptr);
     }
 
-    // make sure clflush completes before memcpy
-    _mm_sfence();
+    // Complete cache-line invalidation before reading the entry data.
+    _mm_mfence();
   }
 
   inline void clwb(const void *addr, uint64_t len) {

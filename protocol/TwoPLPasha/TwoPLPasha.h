@@ -1071,30 +1071,13 @@ class TwoPLPasha {
   }
 
   void sync_messages(TransactionType &txn, bool wait_response = true) {
-    flush_outgoing_messages(txn);
-    if (wait_response) {
-      wait_for_pending_responses(txn);
-    }
-  }
-
- private:
-  void flush_outgoing_messages(TransactionType &txn) {
     txn.message_flusher();
-  }
-
-  void wait_for_pending_responses(TransactionType &txn) {
-    if (txn.pendingResponses == 0)
+    if (!wait_response || txn.pendingResponses == 0) {
       return;
+    }
 
-    // Record statistics for response waiting
-    txn.pending_response_rounds++;
-    txn.total_pending_responses += txn.pendingResponses;
+    ScopedTimer t_remote_work([&txn](uint64_t us) { txn.record_remote_work_time(us); });
 
-    ScopedTimer t([&txn](uint64_t us) { txn.record_remote_work_time(us); });
-
-    // Poll message queue until all responses are received.
-    // Note: We also process incoming requests during this wait to avoid deadlock
-    // in scenarios where multiple nodes are waiting for each other's responses.
     while (txn.pendingResponses > 0) {
       txn.process_incoming_messages();
     }

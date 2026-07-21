@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "Time.h"
+#include "common/CXLCacheOps.h"
 #include "common/LockfreeQueue.h"
 #include "common/Percentile.h"
 
@@ -547,7 +548,6 @@ class PashaGroupCommitLogger : public WALLogger {
 class CXLWALLogger : public WALLogger {
  private:
   static constexpr uint64_t max_buffer_size = 1024 * 1024 * 4;
-  static constexpr uint64_t cacheline_size = 64;
 
   char buffer[max_buffer_size];
   uint64_t offset;  // Used for staging-free mode
@@ -585,7 +585,7 @@ class CXLWALLogger : public WALLogger {
     write_ptr += sizeof(entry_count);
 
     uint64_t record_size = sizeof(tid) + sizeof(entry_count);
-    clwb_only(buffer + offset, record_size);
+    cxl_writeback_range_no_fence(buffer + offset, record_size);
     offset += record_size;
   }
 
@@ -605,10 +605,10 @@ class CXLWALLogger : public WALLogger {
 
     if (persist) {
       // Traditional mode treats persist=true as transaction boundary.
-      clwb(write_ptr, write_size);
+      cxl_writeback_range(write_ptr, write_size);
       offset = 0;
     } else {
-      clwb_only(write_ptr, write_size);
+      cxl_writeback_range_no_fence(write_ptr, write_size);
     }
 
     return end_offset;
@@ -697,42 +697,21 @@ class CXLWALLogger : public WALLogger {
       record_size += value_size;
     }
 
-    // ✅ Performance optimization: Use clwb_only to allow overlapping flushes
-    // sfence will be executed once after all logs are written
-    clwb_only(buffer + offset, record_size);
+    // Defer completion so writebacks from all records can overlap.
+    cxl_writeback_range_no_fence(buffer + offset, record_size);
     offset += record_size;
   }
 
   /**
    * Write ordering guarantee:
-   * 1. All log entries are clwb_only()'d (no fence)
-   * 2. End record (same format as begin) is clwb_only()'d
-   * 3. sfence() ensures ALL writes are persisted atomically
+   * 1. All log entries are written back without a fence
+   * 2. The end record (same format as begin) is also written back without a fence
+   * 3. sync() executes one sfence after all record writebacks
    *
    * During recovery:
    * - If the end record is missing or does not match the begin record,
    *   the transaction is incomplete and must be rolled back.
    */
-
-  // ✅ Optimized: clwb without sfence for staging-free logging
-  // This allows overlapping flushes across multiple entries
-  inline void clwb_only(const void *addr, uint64_t len) {
-    for (uint64_t ptr = (uint64_t)addr & ~(cacheline_size - 1); ptr < (uint64_t)addr + len;
-         ptr += cacheline_size) {
-      _mm_clwb((void *)ptr);
-    }
-  }
-
-  // Execute sfence once after all logs are written
-  inline void sfence() {
-    _mm_sfence();
-  }
-
-  // Legacy clwb with sfence (for compatibility with staging mode)
-  inline void clwb(const void *addr, uint64_t len) {
-    clwb_only(addr, len);
-    _mm_sfence();
-  }
 };
 
 class SimpleWALLogger : public WALLogger {
