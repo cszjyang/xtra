@@ -154,9 +154,21 @@ configuration: 2.4 million records in total, 3 transaction workers per VM,
 python3 scripts/run_ycsb.py results/kick-the-tires
 ```
 
-The command validates the benchmark exit status, build mode, and `Global Stats`,
-then writes the raw log, `manifest.json`, and `summary.csv` under
-`results/kick-the-tires/ycsb/`. Use a fresh result root when running it again.
+The raw benchmark log contains an aggregate result line in the following form
+(abbreviated; numbers may differ):
+
+```text
+Global Stats: total_commit: 1798620 ... P50_latency: 11.8749 us P99_latency: 17.583 us
+```
+
+`total_commit` is the aggregate throughput across all participating hosts, in
+transactions/s, while `P50_latency` and `P99_latency` are measured in
+microseconds. The script preserves the complete log, extracts these metrics
+into `summary.csv`, and records the experiment configuration and source
+revision in `manifest.json`. All files are written under
+`results/kick-the-tires/ycsb/`. Use a fresh result root when running the script
+again.
+
 The 40-second run includes a 10-second warmup followed by the 30-second
 measurement interval used in the paper. It typically completes in about
 5 minutes on the authors' setup. Do not run it concurrently with another
@@ -236,21 +248,20 @@ python3 scripts/fig11_tpcc.py results/paper-run       # About 1 hour
 ```
 
 Each Figure/workload directory contains the per-configuration raw logs,
-`manifest.json`, and an aggregated `summary.csv`. The manifest records the
-complete configuration matrices and source revision. The summary contains only
-the system, dimensions varied by that Figure, throughput, and P50/P99 latency.
-For Figures 8 and 9, `summary.csv` also includes the Motor reference rows from
-[`results/motor`](results/motor). Each locally executed configuration has a raw
-log recording the exact command, timestamps, build mode, and validation status.
-A running or failed sweep keeps `.partial` files so incomplete output cannot be
-mistaken for a validated result. A raw log becomes final only after the
-benchmark exits successfully, prints the expected build mode, and produces a
-valid `Global Stats` line.
+`manifest.json`, and an aggregated `summary.csv`. The summary contains one row
+per successfully completed benchmark configuration, identifying its system and
+Figure-specific dimensions and reporting the throughput and P50/P99 latency
+extracted from its `Global Stats` line. The manifest records the complete
+configuration matrices and source revision. For Figures 8 and 9, `summary.csv`
+also includes the Motor reference rows from
+[`results/motor`](results/motor). Only completed configurations are included in
+the final summary; a running or failed sweep retains `.partial` files.
 
-### Custom Experiment Scripts
+### Configurable Workload Scripts
 
-For custom experiment matrices, edit the list-valued `configs` entries in the
-workload driver and run one driver at a time with a result root:
+The `fig*.py` scripts above use the fixed configurations from the paper. For a
+custom experiment matrix, edit the list-valued `configs` dictionary in one of
+the following workload scripts:
 
 ```bash
 python3 scripts/run_ycsb.py results/custom-run
@@ -258,19 +269,20 @@ python3 scripts/run_smallbank.py results/custom-run
 python3 scripts/run_tpcc.py results/custom-run
 ```
 
-Each driver runs the Cartesian product of its configured values and writes raw
-logs, `manifest.json`, and `summary.csv` under its workload subdirectory. Use an
-absent or empty workload subdirectory for each invocation of a driver. One
-invocation stores every configuration in that driver's Cartesian-product sweep
-in the same subdirectory. The YCSB, SmallBank, and TPC-C drivers may share one
-result root because they use separate `ycsb/`, `smallbank/`, and `tpcc/`
-subdirectories. The list-valued `configs` dictionary in each driver is the
-supported customization interface. Shared execution modes are fixed for the
-validated workflow and documented in
-[`scripts/common.py`](scripts/common.py). The lower-level positional interface
-in `scripts/run.sh` is retained for internal execution and compatibility with
-the Tigon infrastructure; use the Python drivers for custom experiment
-matrices.
+Each script runs every combination in its `configs` dictionary and writes the
+results under the corresponding `ycsb/`, `smallbank/`, or `tpcc/` subdirectory.
+The three workloads may share one fresh result root; rerunning the same workload
+requires another result root.
+
+The lower-level execution interface builds on Tigon's `run.sh`; inherited
+parameters retain the meanings documented in the
+[Tigon artifact](https://github.com/ut-datasys/tigon#test-tigon-in-various-configurations).
+The workload scripts expose the evaluated customization interface, with
+XTRA-specific additions and constraints documented next to their `configs`
+entries. Shared execution modes are fixed for the validated workflow and
+documented in [`scripts/common.py`](scripts/common.py). Use the Python workload
+scripts rather than the positional `scripts/run.sh` interface for custom
+experiments.
 
 ## Provenance and License
 
