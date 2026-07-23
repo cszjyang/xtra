@@ -215,19 +215,8 @@ For YCSB, `RW_RATIO` is the read percentage, so 5% writes corresponds to
 
 The AE scripts expose one paper figure and workload per file. All experiment
 parameters are fixed in the corresponding script; the only required argument is
-the result root directory. For example, the following command writes raw logs
-under `results/paper-run/fig8/ycsb/`:
-
-```bash
-python3 scripts/fig8_ycsb.py results/paper-run
-```
-
-Use a fresh result root for each complete reproduction run. Each Figure script
-refuses to reuse a non-empty Figure/workload directory, stops on a failed or
-incomplete benchmark, and records the exact commands and source revision. Run
-the in-repository series for Figures 8--11 with the same result root; their
-Figure/workload subdirectories remain independent. Approximate wall times shown
-below were observed on the authors' eight-VM setup and may vary by machine:
+the result root directory. Approximate wall times shown below were observed on
+the authors' eight-VM setup and may vary by machine:
 
 ```bash
 python3 scripts/fig8_ycsb.py results/paper-run       # About 1 hour
@@ -247,15 +236,19 @@ python3 scripts/fig11_smallbank.py results/paper-run  # About 1 hour
 python3 scripts/fig11_tpcc.py results/paper-run       # About 1 hour
 ```
 
-Each Figure/workload directory contains the per-configuration raw logs,
-`manifest.json`, and an aggregated `summary.csv`. The summary contains one row
-per successfully completed benchmark configuration, identifying its system and
-Figure-specific dimensions and reporting the throughput and P50/P99 latency
-extracted from its `Global Stats` line. The manifest records the complete
-configuration matrices and source revision. For Figures 8 and 9, `summary.csv`
-also includes the Motor reference rows from
-[`results/motor`](results/motor). Only completed configurations are included in
-the final summary; a running or failed sweep retains `.partial` files.
+For one complete reproduction of Figures 8--11, use a new result root; all
+commands above may share it. With `results/paper-run`, for example, Figure 8
+YCSB results are written under `results/paper-run/fig8/ycsb/`.
+
+Each Figure/workload directory contains per-configuration raw logs,
+`manifest.json`, and an aggregated `summary.csv`. The manifest records the
+configuration matrices and source revision. The summary contains one row per
+successfully completed benchmark configuration, including its system,
+Figure-specific dimensions, and the throughput and P50/P99 latency extracted
+from its `Global Stats` line. The summaries for Figures 8 and 9 also include the
+Motor reference rows from [`results/motor`](results/motor). If a configuration
+fails, the script stops and retains `.partial` files; existing results are not
+overwritten.
 
 ### Configurable Workload Scripts
 
