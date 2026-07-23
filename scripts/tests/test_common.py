@@ -16,7 +16,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from common import (  # noqa: E402
     BenchmarkRunError,
-    FigureResultSession,
+    ExperimentResultSession,
     _run_benchmark,
     run_experiments,
 )
@@ -103,7 +103,7 @@ class BenchmarkRunTest(unittest.TestCase):
                     )
 
 
-class FigureResultSessionTest(unittest.TestCase):
+class ExperimentResultSessionTest(unittest.TestCase):
     def test_run_experiments_enables_atomic_output_and_records_rows(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             result_dir = Path(temporary_dir) / "fig8" / "ycsb"
@@ -151,7 +151,7 @@ class FigureResultSessionTest(unittest.TestCase):
 
             terminal_output = io.StringIO()
             with redirect_stdout(terminal_output):
-                with FigureResultSession(
+                with ExperimentResultSession(
                     result_dir,
                     "Figure 8(a)",
                     reference_summary=reference_summary,
@@ -191,7 +191,9 @@ class FigureResultSessionTest(unittest.TestCase):
                 r"(?m)^      Completed in \d+\.\d+s: "
                 r"XTRA-300000-1/15 123 4 9$",
             )
-            self.assertIn(f"Figure completed: {result_dir.resolve()}", progress)
+            self.assertIn(
+                f"Experiment completed: {result_dir.resolve()}", progress
+            )
             self.assertIn(
                 "Included pre-measured reference results: Motor (1 row)",
                 progress,
@@ -254,13 +256,15 @@ class FigureResultSessionTest(unittest.TestCase):
     def test_completed_session_writes_manifest_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             result_dir = Path(temporary_dir) / "fig11" / "ycsb"
-            with FigureResultSession(result_dir, "Figure 11(a)") as session:
+            with ExperimentResultSession(
+                result_dir, "Figure 11(a)"
+            ) as session:
                 session.register_experiment(
                     "HCC",
                     2,
                     {
                         "protocol": ["XTRA"],
-                        "max_migrated_rows_size": [200, 100],
+                        "hcc_budget_bytes": [200, 100],
                     },
                 )
                 (result_dir / "hcc").mkdir()
@@ -274,7 +278,7 @@ class FigureResultSessionTest(unittest.TestCase):
                         atomic_output=True,
                     )
                     session.record(
-                        {"max_migrated_rows_size": budget}, hcc_result
+                        {"hcc_budget_bytes": budget}, hcc_result
                     )
 
                 session.register_experiment(
@@ -282,7 +286,7 @@ class FigureResultSessionTest(unittest.TestCase):
                     1,
                     {
                         "protocol": ["XTRA-NHCC"],
-                        "max_migrated_rows_size": [200],
+                        "hcc_budget_bytes": [200],
                     },
                 )
                 (result_dir / "hcc0").mkdir()
@@ -307,7 +311,7 @@ class FigureResultSessionTest(unittest.TestCase):
                 manifest["experiments"][0]["configuration_matrix"],
                 {
                     "protocol": ["XTRA"],
-                    "max_migrated_rows_size": [200, 100],
+                    "hcc_budget_bytes": [200, 100],
                 },
             )
             self.assertFalse((result_dir / "manifest.json.partial").exists())
@@ -321,7 +325,7 @@ class FigureResultSessionTest(unittest.TestCase):
                     reader.fieldnames,
                     [
                         "system",
-                        "max_migrated_rows_size",
+                        "hcc_budget_bytes",
                         "throughput_txn_per_sec",
                         "p50_latency_us",
                         "p99_latency_us",
@@ -332,7 +336,7 @@ class FigureResultSessionTest(unittest.TestCase):
                 ["XTRA", "XTRA", "XTRA-NHCC"],
             )
             self.assertEqual(
-                [row["max_migrated_rows_size"] for row in rows],
+                [row["hcc_budget_bytes"] for row in rows],
                 ["200", "100", ""],
             )
             self.assertNotIn("observed_build_mode", rows[0])
@@ -352,7 +356,7 @@ class FigureResultSessionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_dir:
             result_dir = Path(temporary_dir) / "fig8" / "ycsb"
             with self.assertRaises(BenchmarkRunError):
-                with FigureResultSession(result_dir, "Figure 8(a)"):
+                with ExperimentResultSession(result_dir, "Figure 8(a)"):
                     _run_benchmark(
                         Path("/bin/sh"),
                         ["-c", shell_command("HCC", include_stats=False)],
@@ -375,7 +379,7 @@ class FigureResultSessionTest(unittest.TestCase):
             (result_dir / "existing.txt").write_text("old", encoding="utf-8")
 
             with self.assertRaisesRegex(FileExistsError, "fresh RESULT_ROOT_DIR"):
-                with FigureResultSession(result_dir, "Figure 8(a)"):
+                with ExperimentResultSession(result_dir, "Figure 8(a)"):
                     pass
 
     def test_empty_result_directory_is_allowed(self) -> None:
@@ -383,7 +387,7 @@ class FigureResultSessionTest(unittest.TestCase):
             result_dir = Path(temporary_dir) / "fig8" / "ycsb"
             result_dir.mkdir(parents=True)
 
-            with FigureResultSession(result_dir, "Figure 8(a)"):
+            with ExperimentResultSession(result_dir, "Figure 8(a)"):
                 pass
 
             self.assertTrue((result_dir / "manifest.json").is_file())
@@ -395,7 +399,7 @@ class FigureResultSessionTest(unittest.TestCase):
             terminal_output = io.StringIO()
 
             with redirect_stdout(terminal_output):
-                with FigureResultSession(
+                with ExperimentResultSession(
                     result_dir,
                     "Figure 8(a)",
                     reference_summary=missing_summary,
@@ -423,7 +427,7 @@ class FigureResultSessionTest(unittest.TestCase):
                 BenchmarkRunError,
                 "Reference summary columns do not match",
             ):
-                with FigureResultSession(
+                with ExperimentResultSession(
                     result_dir,
                     "Figure 8(a)",
                     reference_summary=reference_summary,

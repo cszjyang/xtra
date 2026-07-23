@@ -144,25 +144,27 @@ name to `run.sh`, which chooses the appropriate executable. All baselines use
 the unsuffixed HCC executables. No rebuild or redeployment is required when
 switching between `XTRA` and `XTRA-NHCC` experiments.
 
-## Hello-World Example
+## Kick-the-Tires Example
 
-The following command runs XTRA on the small YCSB configuration: 2.4 million
-records in total, 3 transaction workers per VM, 10 accesses per transaction,
-5% writes, and Zipf `theta=0.7`.
+The default configuration in `scripts/run_ycsb.py` runs XTRA on the small YCSB
+configuration: 2.4 million records in total, 3 transaction workers per VM,
+10 accesses per transaction, 5% writes, and Zipf `theta=0.7`.
 
 ```bash
-./scripts/run.sh YCSB XTRA 8 3 rmw 300000 95 0.7 0 1 0 1 \
-  Clock OnDemand 209715200 1 WriteThrough NonPart 40 10 \
-  CXL_WAL 10000 0 0 10 true
+python3 scripts/run_ycsb.py results/kick-the-tires
 ```
 
-The final output should contain `Global Stats`. `TIME_TO_RUN` includes warmup
-time, so `40 10` represents a 10-second warmup followed by the 30-second
-measurement interval used in the paper.
+The command validates the benchmark exit status, build mode, and `Global Stats`,
+then writes the raw log, `manifest.json`, and `summary.csv` under
+`results/kick-the-tires/ycsb/`. Use a fresh result root when running it again.
+The 40-second run includes a 10-second warmup followed by the 30-second
+measurement interval used in the paper. It typically completes in about
+5 minutes on the authors' setup. Do not run it concurrently with another
+experiment on the same VMs.
 
 ## Experimental Configuration
 
-### Common Configuration
+### Evaluated Default Configuration
 
 | Parameter | Value |
 |---|---|
@@ -244,6 +246,31 @@ A running or failed sweep keeps `.partial` files so incomplete output cannot be
 mistaken for a validated result. A raw log becomes final only after the
 benchmark exits successfully, prints the expected build mode, and produces a
 valid `Global Stats` line.
+
+### Custom Experiment Scripts
+
+For custom experiment matrices, edit the list-valued `configs` entries in the
+workload driver and run one driver at a time with a result root:
+
+```bash
+python3 scripts/run_ycsb.py results/custom-run
+python3 scripts/run_smallbank.py results/custom-run
+python3 scripts/run_tpcc.py results/custom-run
+```
+
+Each driver runs the Cartesian product of its configured values and writes raw
+logs, `manifest.json`, and `summary.csv` under its workload subdirectory. Use an
+absent or empty workload subdirectory for each invocation of a driver. One
+invocation stores every configuration in that driver's Cartesian-product sweep
+in the same subdirectory. The YCSB, SmallBank, and TPC-C drivers may share one
+result root because they use separate `ycsb/`, `smallbank/`, and `tpcc/`
+subdirectories. The list-valued `configs` dictionary in each driver is the
+supported customization interface. Shared execution modes are fixed for the
+validated workflow and documented in
+[`scripts/common.py`](scripts/common.py). The lower-level positional interface
+in `scripts/run.sh` is retained for internal execution and compatibility with
+the Tigon infrastructure; use the Python drivers for custom experiment
+matrices.
 
 ## Provenance and License
 

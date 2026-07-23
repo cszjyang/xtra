@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from common import (
-    FigureResultSession,
+    ExperimentResultSession,
     motor_reference_summary,
     run_experiments,
     run_remote_txn_overhead_ycsb,
@@ -32,7 +32,6 @@ def main() -> None:
         ],
         "host_num": [8],
         "worker_num": [3],
-        "workload": ["rmw"],
         # Figure 8(a) uses 2.4M, 10M, and 40M records in total across
         # eight hosts. The benchmark expects the number of records per host.
         "keys": [300_000, 1_250_000, 5_000_000],
@@ -41,17 +40,7 @@ def main() -> None:
         "zipf_theta": [0.7],
         "global_key_space": [True],
         "cross_ratio": [0],
-        "use_cxl_trans": [1],
-        "use_output_thread": [0],
-        "migration_policy": ["Clock"],
-        "when_to_move_out": ["OnDemand"],
-        "max_migrated_rows_size": [200 * MIB],
-        "enable_scc": [1],
-        "scc_mechanism": ["WriteThrough"],
-        "pre_migrate": ["NonPart"],
-        "logging_type": ["CXL_WAL"],
-        "wal_group_commit_time": [10_000],
-        "model_cxl_search_overhead": [0],
+        "hcc_budget_bytes": [200 * MIB],
         "time_to_run": [40],
         "time_to_warmup": [10],
     }
@@ -62,7 +51,7 @@ def main() -> None:
     host_num = configs["host_num"][0]
 
     description = "Figure 8(a): YCSB dataset scales"
-    with FigureResultSession(
+    with ExperimentResultSession(
         result_dir,
         description,
         reference_summary=motor_reference_summary("fig8", "ycsb"),

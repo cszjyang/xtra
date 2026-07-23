@@ -4,7 +4,11 @@
 import sys
 from pathlib import Path
 
-from common import FigureResultSession, run_experiments, run_remote_txn_overhead_tpcc
+from common import (
+    ExperimentResultSession,
+    run_experiments,
+    run_remote_txn_overhead_tpcc,
+)
 
 
 MIB = 1024 * 1024
@@ -31,22 +35,12 @@ def main() -> None:
         # approximately 60% at the transaction level. Payment uses a
         # per-transaction probability.
         "cross_warehouse_pair": [(9, 90)],
-        "use_cxl_trans": [1],
-        "use_output_thread": [0],
-        "migration_policy": ["Clock"],
-        "when_to_move_out": ["OnDemand"],
-        "max_migrated_rows_size": [
+        "hcc_budget_bytes": [
             200 * MIB,
             100 * MIB,
             50 * MIB,
             10 * MIB,
         ],
-        "enable_scc": [1],
-        "scc_mechanism": ["WriteThrough"],
-        "pre_migrate": ["NonPart"],
-        "logging_type": ["CXL_WAL"],
-        "wal_group_commit_time": [10_000],
-        "model_cxl_search_overhead": [0],
         "time_to_run": [40],
         "time_to_warmup": [10],
     }
@@ -57,23 +51,13 @@ def main() -> None:
         "worker_num": [3],
         "partition_num_per_host": [3],
         "cross_warehouse_pair": [(9, 90)],
-        "use_cxl_trans": [1],
-        "use_output_thread": [0],
-        "migration_policy": ["Clock"],
-        "when_to_move_out": ["OnDemand"],
-        "max_migrated_rows_size": [200 * MIB],
-        "enable_scc": [1],
-        "scc_mechanism": ["WriteThrough"],
-        "pre_migrate": ["NonPart"],
-        "logging_type": ["CXL_WAL"],
-        "wal_group_commit_time": [10_000],
-        "model_cxl_search_overhead": [0],
+        "hcc_budget_bytes": [200 * MIB],
         "time_to_run": [40],
         "time_to_warmup": [10],
     }
 
     description = "Figure 11(c): TPC-C HCC capacity"
-    with FigureResultSession(result_root, description) as result_session:
+    with ExperimentResultSession(result_root, description) as result_session:
         run_experiments(
             str(result_root / "hcc"),
             hcc_configs,

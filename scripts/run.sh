@@ -15,14 +15,16 @@ typeset REMOTE_LOG_DIR="/root/xtra_log"
 source "$SCRIPT_DIR/utilities.sh"
 
 function print_usage {
-        echo "[usage] ./run.sh [TPCC/YCSB/KILL/COMPILE/COMPILE_SYNC/CI/COLLECT_OUTPUTS] EXP-SPECIFIC"
-        echo "TPCC: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM PARTITION_NUM_PER_HOST QUERY_TYPE REMOTE_NEWORDER_PERC REMOTE_PAYMENT_PERC USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS"
-        echo "YCSB: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM QUERY_TYPE KEYS RW_RATIO ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [KEYS_PER_TXN(optional, default=10)] [GLOBAL_KEY_SPACE(optional, default=true)]"
-        echo "SmallBank: [SundialPasha/Sundial/TwoPLPasha/TwoPLPashaPhantom/TwoPL/XTRA/XTRA-NHCC] HOST_NUM WORKER_NUM KEYS ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [GLOBAL_KEY_SPACE(optional, default=true)]"
-        echo "KILL: None"
+        echo "[usage] ./scripts/run.sh COMMAND [ARGUMENTS...]"
+        echo "Commands: TPCC YCSB SmallBank KILL COMPILE COMPILE_SYNC COLLECT_OUTPUTS"
+        echo "Evaluated systems: TwoPLPasha SundialPasha XTRA XTRA-NHCC"
+        echo "Inherited Tigon systems outside the validated AE workflow: Sundial TwoPLPashaPhantom TwoPL"
+        echo "TPCC: SYSTEM HOST_NUM WORKER_NUM PARTITION_NUM_PER_HOST QUERY_TYPE NEWORDER_REMOTE_ORDER_LINE_PERC PAYMENT_REMOTE_TXN_PERC USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS"
+        echo "YCSB: SYSTEM HOST_NUM WORKER_NUM QUERY_TYPE KEYS RW_RATIO ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [KEYS_PER_TXN(default=10)] [GLOBAL_KEY_SPACE(default=true)]"
+        echo "SmallBank: SYSTEM HOST_NUM WORKER_NUM KEYS ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [GLOBAL_KEY_SPACE(default=true)]"
+        echo "KILL: HOST_NUM"
         echo "COMPILE: None (builds HCC and NHCC)"
         echo "COMPILE_SYNC: HOST_NUM (builds and deploys HCC and NHCC)"
-        echo "CI: HOST_NUM WORKER_NUM"
         echo "COLLECT_OUTPUTS: HOST_NUM"
 }
 
@@ -43,6 +45,15 @@ function select_runtime_configuration {
                         ;;
                 *)
                         echo "Unsupported workload for binary selection: $WORKLOAD"
+                        return 1
+                        ;;
+        esac
+
+        case "$SYSTEM_NAME" in
+                SundialPasha|Sundial|TwoPLPasha|TwoPLPashaPhantom|TwoPL|XTRA|XTRA-NHCC)
+                        ;;
+                *)
+                        echo "Unsupported system: $SYSTEM_NAME"
                         return 1
                         ;;
         esac
@@ -833,9 +844,14 @@ function run_exp_smallbank {
 }
 
 # process arguments
-if [ $# -lt 1 ]; then
+if [ $# -eq 0 ]; then
         print_usage
-        exit -1
+        exit 1
+fi
+
+if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+        print_usage
+        exit 0
 fi
 
 typeset RUN_TYPE=$1

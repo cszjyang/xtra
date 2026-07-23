@@ -4,7 +4,11 @@
 import sys
 from pathlib import Path
 
-from common import FigureResultSession, run_experiments, run_remote_txn_overhead_ycsb
+from common import (
+    ExperimentResultSession,
+    run_experiments,
+    run_remote_txn_overhead_ycsb,
+)
 
 
 MIB = 1024 * 1024
@@ -27,30 +31,19 @@ def main() -> None:
         ],
         "host_num": [1, 2, 4, 6, 8],
         "worker_num": [3],
-        "workload": ["rmw"],
         "keys": [1_250_000],
         "keys_per_transaction": [10],
         "rw_ratio": [95],
         "zipf_theta": [0.7],
         "global_key_space": [True],
         "cross_ratio": [0],
-        "use_cxl_trans": [1],
-        "use_output_thread": [0],
-        "migration_policy": ["Clock"],
-        "when_to_move_out": ["OnDemand"],
-        "max_migrated_rows_size": [200 * MIB],
-        "enable_scc": [1],
-        "scc_mechanism": ["WriteThrough"],
-        "pre_migrate": ["NonPart"],
-        "logging_type": ["CXL_WAL"],
-        "wal_group_commit_time": [10_000],
-        "model_cxl_search_overhead": [0],
+        "hcc_budget_bytes": [200 * MIB],
         "time_to_run": [40],
         "time_to_warmup": [10],
     }
 
     description = "Figure 10(a): YCSB host scalability"
-    with FigureResultSession(result_dir, description) as result_session:
+    with ExperimentResultSession(result_dir, description) as result_session:
         run_experiments(
             str(result_dir),
             configs,

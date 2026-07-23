@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from common import (
-    FigureResultSession,
+    ExperimentResultSession,
     motor_reference_summary,
     run_experiments,
     run_remote_txn_overhead_ycsb,
@@ -32,30 +32,19 @@ def main() -> None:
         ],
         "host_num": [8],
         "worker_num": [3],
-        "workload": ["rmw"],
         "keys": [1_250_000],
         "keys_per_transaction": [1, 3, 5, 7, 9],
         "rw_ratio": [50],
         "zipf_theta": [0.7],
         "global_key_space": [True],
         "cross_ratio": [0],
-        "use_cxl_trans": [1],
-        "use_output_thread": [0],
-        "migration_policy": ["Clock"],
-        "when_to_move_out": ["OnDemand"],
-        "max_migrated_rows_size": [200 * MIB],
-        "enable_scc": [1],
-        "scc_mechanism": ["WriteThrough"],
-        "pre_migrate": ["NonPart"],
-        "logging_type": ["CXL_WAL"],
-        "wal_group_commit_time": [10_000],
-        "model_cxl_search_overhead": [0],
+        "hcc_budget_bytes": [200 * MIB],
         "time_to_run": [40],
         "time_to_warmup": [10],
     }
 
     description = "Figure 9(a): YCSB transaction length"
-    with FigureResultSession(
+    with ExperimentResultSession(
         result_dir,
         description,
         reference_summary=motor_reference_summary("fig9", "ycsb"),

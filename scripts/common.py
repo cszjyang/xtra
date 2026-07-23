@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Common benchmark execution functions for TPCC and YCSB workloads.
+Common benchmark execution functions for TPC-C, YCSB, and SmallBank workloads.
 Provides functions to run database benchmarks and save results to files.
 """
 
@@ -17,6 +17,42 @@ from functools import lru_cache
 from itertools import product
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+# These constants define the execution modes validated by the AE workflow.
+# Supported custom sweep dimensions remain next to the workload-specific
+# configs in run_ycsb.py, run_smallbank.py, and run_tpcc.py.
+
+# Standard workload mixes evaluated in the paper.
+_TPCC_QUERY_TYPE = "mixed"
+_YCSB_QUERY_TYPE = "rmw"
+
+# Carry inter-host messages through the shared CXL ring buffers. A dedicated
+# output dispatcher is unnecessary for this transport.
+_USE_CXL_TRANSPORT = 1
+_USE_OUTPUT_THREAD = 0
+
+# Use Tigon's migrated-row copy elision and the evaluated cache replacement
+# combination. Other Pasha policies are outside the validated AE workflow.
+_ENABLE_MIGRATION_OPTIMIZATION = 1
+_MIGRATION_POLICY = "Clock"
+_WHEN_TO_MOVE_OUT = "OnDemand"
+
+# Keep migrated Pasha rows coherent by writing updates through to their shared
+# copies, and initialize non-partitioned/shared tables before measurement.
+_ENABLE_SCC = 1
+_SCC_MECHANISM = "WriteThrough"
+_PRE_MIGRATE = "NonPart"
+
+# All evaluated systems use per-worker CXL-backed WAL. EPOCH_LENGTH remains a
+# required run.sh position but is ignored by CXL_WAL.
+_LOGGING_TYPE = "CXL_WAL"
+_EPOCH_LENGTH = 10_000
+
+# Do not inject synthetic index-search work or collect auxiliary per-VM logs;
+# each Python driver already captures and validates the benchmark output.
+_MODEL_CXL_SEARCH_OVERHEAD = 0
+_GATHER_OUTPUTS = 0
 
 
 def _get_script_dir() -> Path:
@@ -99,8 +135,8 @@ def _csv_value(value: Any) -> Any:
     return value
 
 
-class FigureResultSession:
-    """Own one Figure/workload result directory and finalize it atomically."""
+class ExperimentResultSession:
+    """Own one experiment result directory and finalize it atomically."""
 
     _MANIFEST_PARTIAL = "manifest.json.partial"
     _SUMMARY_PARTIAL = "summary.csv.partial"
@@ -135,7 +171,7 @@ class FigureResultSession:
         self._source_commit = "unavailable"
         self._source_dirty = False
 
-    def __enter__(self) -> "FigureResultSession":
+    def __enter__(self) -> "ExperimentResultSession":
         self._load_reference_summary()
         self.result_dir.parent.mkdir(parents=True, exist_ok=True)
         if self.result_dir.exists():
@@ -208,7 +244,7 @@ class FigureResultSession:
             if self._rows or self._reference_rows
             else "manifest.json"
         )
-        print(f"Figure completed: {self.result_dir.resolve()}")
+        print(f"Experiment completed: {self.result_dir.resolve()}")
         if self._reference_rows:
             systems = ", ".join(self._reference_systems)
             row_label = "row" if len(self._reference_rows) == 1 else "rows"
@@ -403,7 +439,7 @@ def run_experiments(
     print_config_func: Callable[[Dict[str, Any], int, int], None] = None,  # type: ignore
     compact_mode: bool = False,
     benchmark_name: str = "",
-    result_session: Optional[FigureResultSession] = None,
+    result_session: Optional[ExperimentResultSession] = None,
 ) -> None:
     """
     Run experiments for all configuration combinations.
@@ -415,10 +451,10 @@ def run_experiments(
         description: Optional description of the experiment set
         print_config_func: Optional function to print configuration details.
                           Takes (config_dict, current_idx, total_configs) as arguments.
-        result_session: Optional Figure result owner for validated AE runs. The
-                        complete matrix is stored in its manifest, while only
-                        parameters with multiple values are stored as summary
-                        dimensions.
+        result_session: Optional experiment result owner for validated runs.
+                        The complete matrix is stored in its manifest, while
+                        only parameters with multiple values are stored as
+                        summary dimensions.
     """
     # Calculate total number of configurations
     total_configs = 1
@@ -430,7 +466,7 @@ def run_experiments(
         return
 
     if result_session is not None and not compact_mode:
-        raise ValueError("Figure result sessions require compact_mode=True")
+        raise ValueError("Experiment result sessions require compact_mode=True")
 
     if result_session is not None:
         result_session.register_experiment(description, total_configs, configs)
@@ -778,17 +814,7 @@ def run_remote_txn_overhead_tpcc(
     host_num: int,
     worker_num: int,
     partition_num_per_host: int,
-    use_cxl_trans: int,
-    use_output_thread: int,
-    migration_policy: str,
-    when_to_move_out: int,
-    max_migrated_rows_size: int,
-    enable_scc: int,
-    scc_mechanism: str,
-    pre_migrate: str,
-    logging_type: str,
-    wal_group_commit_time: int,
-    model_cxl_search_overhead: int,
+    hcc_budget_bytes: int,
     time_to_run: int,
     time_to_warmup: int,
     cross_warehouse_pair: Tuple[int, int],
@@ -820,9 +846,10 @@ def run_remote_txn_overhead_tpcc(
 
     filename = (
         f"tpcc-{protocol}-{host_num}-{worker_num}-{partition_num_per_host}-"
-        f"{use_cxl_trans}-{use_output_thread}-{migration_policy}-{when_to_move_out}-"
-        f"{max_migrated_rows_size}-{enable_scc}-{scc_mechanism}-{pre_migrate}-"
-        f"{logging_type}-{wal_group_commit_time}-{model_cxl_search_overhead}-"
+        f"{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-{_MIGRATION_POLICY}-"
+        f"{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-{_ENABLE_SCC}-"
+        f"{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
+        f"{_MODEL_CXL_SEARCH_OVERHEAD}-"
         f"neworder{neworder_cross_ratio}-payment{payment_cross_ratio}.txt"
     )
 
@@ -830,11 +857,14 @@ def run_remote_txn_overhead_tpcc(
     run_script = _get_script_dir() / "run.sh"
 
     args = [
-        "TPCC", protocol, host_num, worker_num, partition_num_per_host, "mixed",
-        neworder_cross_ratio, payment_cross_ratio, use_cxl_trans, use_output_thread, 1,
-        migration_policy, when_to_move_out, max_migrated_rows_size, enable_scc,
-        scc_mechanism, pre_migrate, time_to_run, time_to_warmup, logging_type,
-        wal_group_commit_time, model_cxl_search_overhead, 0
+        "TPCC", protocol, host_num, worker_num, partition_num_per_host,
+        _TPCC_QUERY_TYPE, neworder_cross_ratio, payment_cross_ratio,
+        _USE_CXL_TRANSPORT, _USE_OUTPUT_THREAD,
+        _ENABLE_MIGRATION_OPTIMIZATION, _MIGRATION_POLICY,
+        _WHEN_TO_MOVE_OUT, hcc_budget_bytes, _ENABLE_SCC,
+        _SCC_MECHANISM, _PRE_MIGRATE, time_to_run, time_to_warmup,
+        _LOGGING_TYPE, _EPOCH_LENGTH, _MODEL_CXL_SEARCH_OVERHEAD,
+        _GATHER_OUTPUTS,
     ]
     run_tag = (
         f"neworder_cross_warehouse_ratio={neworder_cross_ratio}%, "
@@ -859,21 +889,10 @@ def run_remote_txn_overhead_ycsb(
     protocol: str,
     host_num: int,
     worker_num: int,
-    workload: str,
     keys: int,
     rw_ratio: int,
     zipf_theta: float,
-    use_cxl_trans: int,
-    use_output_thread: int,
-    migration_policy: str,
-    when_to_move_out: int,
-    max_migrated_rows_size: int,
-    enable_scc: int,
-    scc_mechanism: str,
-    pre_migrate: str,
-    logging_type: str,
-    wal_group_commit_time: int,
-    model_cxl_search_overhead: int,
+    hcc_budget_bytes: int,
     time_to_run: int,
     time_to_warmup: int,
     keys_per_transaction: int = 10,
@@ -900,10 +919,11 @@ def run_remote_txn_overhead_ycsb(
     )
     keys_per_txn_suffix = "" if keys_per_transaction == 10 else f"-kpt{keys_per_transaction}"
     filename = (
-        f"ycsb-{protocol}-{workload}-{host_num}-{worker_num}-{keys}-{rw_ratio}-{zipf_theta}-"
-        f"{use_cxl_trans}-{use_output_thread}-{migration_policy}-{when_to_move_out}-"
-        f"{max_migrated_rows_size}-{enable_scc}-{scc_mechanism}-{pre_migrate}-"
-        f"{logging_type}-{wal_group_commit_time}-{model_cxl_search_overhead}"
+        f"ycsb-{protocol}-{_YCSB_QUERY_TYPE}-{host_num}-{worker_num}-{keys}-"
+        f"{rw_ratio}-{zipf_theta}-{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-"
+        f"{_MIGRATION_POLICY}-{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-"
+        f"{_ENABLE_SCC}-{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-"
+        f"{_EPOCH_LENGTH}-{_MODEL_CXL_SEARCH_OVERHEAD}"
         f"{key_space_suffix}{keys_per_txn_suffix}.txt"
     )
 
@@ -911,12 +931,14 @@ def run_remote_txn_overhead_ycsb(
     run_script = _get_script_dir() / "run.sh"
 
     args = [
-        "YCSB", protocol, host_num, worker_num, workload, keys, rw_ratio, zipf_theta,
-        cross_ratio, use_cxl_trans, use_output_thread, 1, migration_policy,
-        when_to_move_out, max_migrated_rows_size, enable_scc, scc_mechanism,
-        pre_migrate, time_to_run, time_to_warmup,
-        logging_type, wal_group_commit_time, model_cxl_search_overhead, 0,
-        keys_per_transaction, str(global_key_space).lower()
+        "YCSB", protocol, host_num, worker_num, _YCSB_QUERY_TYPE, keys,
+        rw_ratio, zipf_theta, cross_ratio, _USE_CXL_TRANSPORT,
+        _USE_OUTPUT_THREAD, _ENABLE_MIGRATION_OPTIMIZATION,
+        _MIGRATION_POLICY, _WHEN_TO_MOVE_OUT, hcc_budget_bytes,
+        _ENABLE_SCC, _SCC_MECHANISM, _PRE_MIGRATE, time_to_run,
+        time_to_warmup, _LOGGING_TYPE, _EPOCH_LENGTH,
+        _MODEL_CXL_SEARCH_OVERHEAD, _GATHER_OUTPUTS,
+        keys_per_transaction, str(global_key_space).lower(),
     ]
     run_tag = (
         "key_space=global"
@@ -944,17 +966,7 @@ def run_remote_txn_overhead_smallbank(
     worker_num: int,
     keys: int,
     zipf_theta: float,
-    use_cxl_trans: int,
-    use_output_thread: int,
-    migration_policy: str,
-    when_to_move_out: int,
-    max_migrated_rows_size: int,
-    enable_scc: int,
-    scc_mechanism: str,
-    pre_migrate: str,
-    logging_type: str,
-    wal_group_commit_time: int,
-    model_cxl_search_overhead: int,
+    hcc_budget_bytes: int,
     time_to_run: int,
     time_to_warmup: int,
     global_key_space: bool = True,
@@ -980,9 +992,10 @@ def run_remote_txn_overhead_smallbank(
     )
     filename = (
         f"smallbank-{protocol}-{host_num}-{worker_num}-{keys}-{zipf_theta}-"
-        f"{use_cxl_trans}-{use_output_thread}-{migration_policy}-{when_to_move_out}-"
-        f"{max_migrated_rows_size}-{enable_scc}-{scc_mechanism}-{pre_migrate}-"
-        f"{logging_type}-{wal_group_commit_time}-{model_cxl_search_overhead}"
+        f"{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-{_MIGRATION_POLICY}-"
+        f"{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-{_ENABLE_SCC}-"
+        f"{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
+        f"{_MODEL_CXL_SEARCH_OVERHEAD}"
         f"{key_space_suffix}.txt"
     )
 
@@ -991,11 +1004,12 @@ def run_remote_txn_overhead_smallbank(
 
     args = [
         "SmallBank", protocol, host_num, worker_num, keys, zipf_theta,
-        cross_ratio, use_cxl_trans, use_output_thread, 1, migration_policy,
-        when_to_move_out, max_migrated_rows_size, enable_scc, scc_mechanism,
-        pre_migrate, time_to_run, time_to_warmup, logging_type,
-        wal_group_commit_time, model_cxl_search_overhead, 0,
-        str(global_key_space).lower()
+        cross_ratio, _USE_CXL_TRANSPORT, _USE_OUTPUT_THREAD,
+        _ENABLE_MIGRATION_OPTIMIZATION, _MIGRATION_POLICY,
+        _WHEN_TO_MOVE_OUT, hcc_budget_bytes, _ENABLE_SCC,
+        _SCC_MECHANISM, _PRE_MIGRATE, time_to_run, time_to_warmup,
+        _LOGGING_TYPE, _EPOCH_LENGTH, _MODEL_CXL_SEARCH_OVERHEAD,
+        _GATHER_OUTPUTS, str(global_key_space).lower(),
     ]
     run_tag = (
         "key_space=global"
@@ -1024,39 +1038,33 @@ def run_tpcc_single(
     partition_num_per_host: int,
     remote_payment_perc: int,
     remote_neworder_perc: int,
-    use_cxl_trans: int,
-    use_output_thread: int,
-    migration_policy: str,
-    when_to_move_out: int,
-    max_migrated_rows_size: int,
-    enable_scc: int,
-    scc_mechanism: str,
-    pre_migrate: str,
-    logging_type: str,
-    wal_group_commit_time: int,
-    model_cxl_search_overhead: int,
+    hcc_budget_bytes: int,
     time_to_run: int,
-    time_to_warmup: int
+    time_to_warmup: int,
 ) -> None:
     """
     Run a single TPCC benchmark with specified remote transaction percentages.
     """
     filename = (
         f"tpcc-{protocol}-{host_num}-{worker_num}-{partition_num_per_host}-"
-        f"{use_cxl_trans}-{use_output_thread}-{migration_policy}-{when_to_move_out}-"
-        f"{max_migrated_rows_size}-{enable_scc}-{scc_mechanism}-{pre_migrate}-"
-        f"{logging_type}-{wal_group_commit_time}-{model_cxl_search_overhead}.txt"
+        f"{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-{_MIGRATION_POLICY}-"
+        f"{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-{_ENABLE_SCC}-"
+        f"{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
+        f"{_MODEL_CXL_SEARCH_OVERHEAD}.txt"
     )
     
     result_file = _prepare_output(result_dir, filename)
     run_script = _get_script_dir() / "run.sh"
     
     args = [
-        "TPCC", protocol, host_num, worker_num, partition_num_per_host, "mixed",
-        remote_payment_perc, remote_neworder_perc, use_cxl_trans, use_output_thread, 1,
-        migration_policy, when_to_move_out, max_migrated_rows_size, enable_scc,
-        scc_mechanism, pre_migrate, time_to_run, time_to_warmup, logging_type,
-        wal_group_commit_time, model_cxl_search_overhead, 0
+        "TPCC", protocol, host_num, worker_num, partition_num_per_host,
+        _TPCC_QUERY_TYPE, remote_payment_perc, remote_neworder_perc,
+        _USE_CXL_TRANSPORT, _USE_OUTPUT_THREAD,
+        _ENABLE_MIGRATION_OPTIMIZATION, _MIGRATION_POLICY,
+        _WHEN_TO_MOVE_OUT, hcc_budget_bytes, _ENABLE_SCC,
+        _SCC_MECHANISM, _PRE_MIGRATE, time_to_run, time_to_warmup,
+        _LOGGING_TYPE, _EPOCH_LENGTH, _MODEL_CXL_SEARCH_OVERHEAD,
+        _GATHER_OUTPUTS,
     ]
     run_tag = (
         f"neworder={remote_neworder_perc}%, "
@@ -1077,26 +1085,15 @@ def run_ycsb_single(
     protocol: str,
     host_num: int,
     worker_num: int,
-    workload: str,
     keys: int,
     rw_ratio: int,
     zipf_theta: float,
     cross_ratio: int,
-    use_cxl_trans: int,
-    use_output_thread: int,
-    migration_policy: str,
-    when_to_move_out: int,
-    max_migrated_rows_size: int,
-    enable_scc: int,
-    scc_mechanism: str,
-    pre_migrate: str,
-    logging_type: str,
-    wal_group_commit_time: int,
-    model_cxl_search_overhead: int,
+    hcc_budget_bytes: int,
     time_to_run: int,
     time_to_warmup: int,
     keys_per_transaction: int = 10,
-    global_key_space: bool = True
+    global_key_space: bool = True,
 ) -> None:
     """
     Run one YCSB configuration with explicit key-space sampling.
@@ -1112,10 +1109,11 @@ def run_ycsb_single(
     )
     keys_per_txn_suffix = "" if keys_per_transaction == 10 else f"-kpt{keys_per_transaction}"
     filename = (
-        f"ycsb-{protocol}-{workload}-{host_num}-{worker_num}-{keys}-{rw_ratio}-{zipf_theta}-"
-        f"{use_cxl_trans}-{use_output_thread}-{migration_policy}-{when_to_move_out}-"
-        f"{max_migrated_rows_size}-{enable_scc}-{scc_mechanism}-{pre_migrate}-"
-        f"{logging_type}-{wal_group_commit_time}-{model_cxl_search_overhead}"
+        f"ycsb-{protocol}-{_YCSB_QUERY_TYPE}-{host_num}-{worker_num}-{keys}-"
+        f"{rw_ratio}-{zipf_theta}-{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-"
+        f"{_MIGRATION_POLICY}-{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-"
+        f"{_ENABLE_SCC}-{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-"
+        f"{_EPOCH_LENGTH}-{_MODEL_CXL_SEARCH_OVERHEAD}"
         f"{key_space_suffix}{keys_per_txn_suffix}.txt"
     )
     
@@ -1123,12 +1121,14 @@ def run_ycsb_single(
     run_script = _get_script_dir() / "run.sh"
     
     args = [
-        "YCSB", protocol, host_num, worker_num, workload, keys, rw_ratio, zipf_theta,
-        cross_ratio, use_cxl_trans, use_output_thread, 1, migration_policy,
-        when_to_move_out, max_migrated_rows_size, enable_scc, scc_mechanism,
-        pre_migrate, time_to_run, time_to_warmup, logging_type,
-        wal_group_commit_time, model_cxl_search_overhead, 0,
-        keys_per_transaction, str(global_key_space).lower()
+        "YCSB", protocol, host_num, worker_num, _YCSB_QUERY_TYPE, keys,
+        rw_ratio, zipf_theta, cross_ratio, _USE_CXL_TRANSPORT,
+        _USE_OUTPUT_THREAD, _ENABLE_MIGRATION_OPTIMIZATION,
+        _MIGRATION_POLICY, _WHEN_TO_MOVE_OUT, hcc_budget_bytes,
+        _ENABLE_SCC, _SCC_MECHANISM, _PRE_MIGRATE, time_to_run,
+        time_to_warmup, _LOGGING_TYPE, _EPOCH_LENGTH,
+        _MODEL_CXL_SEARCH_OVERHEAD, _GATHER_OUTPUTS,
+        keys_per_transaction, str(global_key_space).lower(),
     ]
     run_tag = (
         "key_space=global"

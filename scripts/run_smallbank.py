@@ -1,128 +1,71 @@
 #!/usr/bin/env python3
-"""
-Smallbank Benchmark Runner
-
-This script runs Smallbank benchmarks with different configurations.
-It generates all combinations of specified parameters using Cartesian product
-and runs experiments for each configuration.
-
-Usage:
-    ./run_smallbank.py RESULT_ROOT_DIR
-"""
+"""Run a configurable SmallBank experiment matrix."""
 
 import sys
-import os
 from pathlib import Path
 
-# Import common benchmark functions
-from common import run_remote_txn_overhead_smallbank, run_experiments  # type: ignore
+from common import (
+    ExperimentResultSession,
+    run_experiments,
+    run_remote_txn_overhead_smallbank,
+)
 
 
-def print_smallbank_config(config, idx, total_configs):
-    """Print SmallBank-specific configuration details."""
-    print(f"  Keys per partition: {config['keys']}")
-    print(f"  Zipf Theta: {config['zipf_theta']}")
-    print(f"  Global Key Space: {config['global_key_space']}")
-    if not config['global_key_space']:
-        print(f"  Cross Ratio: {config['cross_ratio']}%")
+MIB = 1024 * 1024
 
 
-def main():
-    """Main function to run Smallbank benchmarks with various configurations."""
-    
-    # Parse command line arguments
+def main() -> None:
     if len(sys.argv) != 2:
         print(f"[usage] {sys.argv[0]} RESULT_ROOT_DIR")
         sys.exit(1)
-    
-    result_root_dir = sys.argv[1]
-    result_dir = os.path.join(result_root_dir, "smallbank")
-    
-    # Create result directory
-    Path(result_dir).mkdir(parents=True, exist_ok=True)
-    
-    ########### Baselines BEGIN ###########
-    
-    # Uncomment to run baseline configurations
-    # Each key is a parameter name, each value is a list of options to test
-    
-    # baseline_configs = {
-    #     'protocol': ['TwoPL', 'Sundial'],
-    #     'host_num': [8],
-    #     'worker_num': [3],
-    #     'keys': [10000000],  # 10M accounts per partition
-    #     'zipf_theta': [0.7],
-    #     'global_key_space': [True],
-    #     'cross_ratio': [0],
-    #     'use_cxl_trans': [1],
-    #     'use_output_thread': [0],
-    #     'migration_policy': ['NoMoveOut'],
-    #     'when_to_move_out': ['OnDemand'],
-    #     'max_migrated_rows_size': [0],
-    #     'enable_scc': [0],
-    #     'scc_mechanism': ['NoOP'],
-    #     'pre_migrate': ['None'],
-    #     'logging_type': ['GROUP_WAL'],
-    #     'wal_group_commit_time': [10000],
-    #     'model_cxl_search_overhead': [0],
-    #     'time_to_run': [30],
-    #     'time_to_warmup': [10],
-    # }
-    # 
-    # run_experiments(result_dir, baseline_configs, run_remote_txn_overhead_smallbank,
-    #                 "Baseline Configurations", print_smallbank_config)
-    
-    ########### Baselines END ###########
-    
-    
-    ########### Tigon Experiments BEGIN ###########
-    
-    # Define candidate values for each parameter
-    # Modify these lists to add or remove configuration options
-    # Each key is a parameter name, each value is a list of options to test
-    
-    # Smallbank Transaction Mix (standard):
-    # - Balance: 15% (read-only, single partition)
-    # - DepositChecking: 15% (single partition)
-    # - TransactSaving: 15% (single partition)
-    # - Amalgamate: 15% (can be cross-partition)
-    # - WriteCheck: 15% (single partition)
-    # - SendPayment: 25% (can be cross-partition)
-    
-    tigon_configs = {
-        'protocol': ['TwoPLPasha', 'SundialPasha'],  # Can add 'TwoPLPasha', 'XTRA', etc.
-        'host_num': [8],
-        'worker_num': [3],
-        'keys': [k // 8 for k in [20000000, ]],  # 20M accounts in total across 8 hosts
-        'zipf_theta': [0.7,],
-        'global_key_space': [True],  # paper configuration; set to False for partitioned sampling
-        'cross_ratio': [0],  # used only when global_key_space is False
-        'use_cxl_trans': [1],
-        'use_output_thread': [0],
-        'migration_policy': ['Clock'],
-        'when_to_move_out': ['OnDemand'],
-        'max_migrated_rows_size': [1024 * 1024 * 200],  # bytes
-        'enable_scc': [1],
-        'scc_mechanism': ['WriteThrough'],
-        'pre_migrate': ['NonPart'],
-        'logging_type': ['CXL_WAL'],
-        'wal_group_commit_time': [10000],  # milliseconds
-        'model_cxl_search_overhead': [0],
-        'time_to_run': [30],  # seconds
-        'time_to_warmup': [10],  # seconds
+
+    result_dir = Path(sys.argv[1]) / "smallbank"
+    print(f"Results directory: {result_dir.resolve()}")
+
+    # Shared execution modes are fixed and documented in common.py. The lists
+    # below are supported sweep dimensions with small evaluated defaults.
+    configs = {
+        # Artifact-level system selector. Evaluated systems are TwoPLPasha,
+        # SundialPasha, XTRA-NHCC, and XTRA.
+        "protocol": ["XTRA"],
+        # Number of already running VMs to use. Figure 10 evaluates 1, 2, 4,
+        # 6, and 8 hosts.
+        "host_num": [8],
+        # Transaction workers per host; the evaluated 4-vCPU VM uses three.
+        "worker_num": [3],
+        # Accounts per host; evaluated scales use 150K, 625K, and 2.5M.
+        "keys": [150_000],
+        # Zipf theta is 0 for uniform access and lies in (0, 1) for Zipfian
+        # access. Figure 9(b) evaluates 0, 0.5, 0.7, 0.9, and 0.99.
+        "zipf_theta": [0.7],
+        # True samples account operands from the database-wide account space.
+        # False keeps each transaction's primary account in its local partition.
+        "global_key_space": [True],
+        # With partitioned sampling, the percentage (0--100) of two-account
+        # transactions that select their second account remotely. Must be 0
+        # for global sampling.
+        "cross_ratio": [0],
+        # Budget in bytes: HCC migrated-row cache for Pasha and Coordination
+        # Directory capacity for XTRA/XTRA-NHCC. Figure 11 also evaluates 100,
+        # 50, and 10 MiB.
+        "hcc_budget_bytes": [200 * MIB],
+        # Durations in seconds. Total duration includes warmup, which must be
+        # shorter than the total duration.
+        "time_to_run": [40],
+        "time_to_warmup": [10],
     }
-    
-    run_experiments(
-        result_dir,
-        tigon_configs,
-        run_remote_txn_overhead_smallbank,
-        "Tigon-TwoPL Experiments",
-        print_smallbank_config,
-        compact_mode=True,
-        benchmark_name="smallbank"
-    )
-    
-    ########### Tigon Experiments END ###########
+
+    description = "Custom SmallBank experiments"
+    with ExperimentResultSession(result_dir, description) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_smallbank,
+            description,
+            compact_mode=True,
+            benchmark_name="smallbank",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":

@@ -1,135 +1,76 @@
 #!/usr/bin/env python3
-"""
-YCSB Benchmark Runner
-
-This script runs YCSB benchmarks with different configurations.
-It generates all combinations of specified parameters using Cartesian product
-and runs experiments for each configuration.
-
-Usage:
-    ./run_ycsb.py RESULT_ROOT_DIR
-"""
+"""Run a configurable YCSB experiment matrix."""
 
 import sys
-import os
 from pathlib import Path
 
-# Import common benchmark functions
-from common import run_remote_txn_overhead_ycsb, run_experiments  # type: ignore
+from common import (
+    ExperimentResultSession,
+    run_experiments,
+    run_remote_txn_overhead_ycsb,
+)
 
 
-def print_ycsb_config(config, idx, total_configs):
-    """Print YCSB-specific configuration details."""
-    print(f"  RW Ratio: {config['rw_ratio']}")
-    print(f"  Zipf Theta: {config['zipf_theta']}")
-    print(f"  Keys Per Transaction: {config['keys_per_transaction']}")
-    print(f"  Global Key Space: {config['global_key_space']}")
-    if not config['global_key_space']:
-        print(f"  Cross Ratio: {config['cross_ratio']}%")
+MIB = 1024 * 1024
 
 
-def main():
-    """Main function to run YCSB benchmarks with various configurations."""
-    
-    # Parse command line arguments
+def main() -> None:
     if len(sys.argv) != 2:
         print(f"[usage] {sys.argv[0]} RESULT_ROOT_DIR")
         sys.exit(1)
-    
-    result_root_dir = sys.argv[1]
-    result_dir = os.path.join(result_root_dir, "ycsb")
-    
-    # Create result directory
-    Path(result_dir).mkdir(parents=True, exist_ok=True)
-    
-    ########### Baselines BEGIN ###########
-    
-    # Uncomment to run baseline configurations
-    # Each key is a parameter name, each value is a list of options to test
-    
-    # baseline_configs = {
-    #     'protocol': ['TwoPL', 'Sundial'],
-    #     'host_num': [8],
-    #     'worker_num': [4],
-    #     'workload': ['rmw'],
-    #     'keys': [300000],
-    #     'keys_per_transaction': [10],
-    #     'rw_ratio': [100, 0, 95, 50],
-    #     'zipf_theta': [0.7],
-    #     'global_key_space': [True],
-    #     'cross_ratio': [0],
-    #     'use_cxl_trans': [1],
-    #     'use_output_thread': [0],
-    #     'migration_policy': ['NoMoveOut'],
-    #     'when_to_move_out': ['OnDemand'],
-    #     'max_migrated_rows_size': [0],
-    #     'enable_scc': [0],
-    #     'scc_mechanism': ['NoOP'],
-    #     'pre_migrate': ['None'],
-    #     'logging_type': ['GROUP_WAL'],
-    #     'wal_group_commit_time': [10000],
-    #     'model_cxl_search_overhead': [0],
-    #     'time_to_run': [30],
-    #     'time_to_warmup': [10]
-    # }
-    # 
-    # run_experiments(result_dir, baseline_configs, run_remote_txn_overhead_ycsb,
-    #                 "Baseline Configurations", print_ycsb_config)
-    
-    ########### Baselines END ###########
-    
-    
-    ########### Tigon Experiments BEGIN ###########
-    
-    # Define candidate values for each parameter
-    # Modify these lists to add or remove configuration options
-    # Each key is a parameter name, each value is a list of options to test
-    
-    # YCSB Transaction Characteristics:
-    # - rmw: keys_per_transaction keys per transaction (default 10)
-    # - scan: 2 scan operations per transaction
-    # - insert: 1 insert (scans 10 keys to find a hole first)
-    # - delete: 1 delete (scans 1 key first)
-    # - mixed: 80% scan, 10% insert, 10% delete
-    
-    tigon_configs = {
-        'protocol': ['TwoPLPasha', 'SundialPasha', 'XTRA'],  # Can add 'TwoPLPasha', 'SundialPasha', 'XTRA', etc.
-        'host_num': [8],
-        'worker_num': [3],
-        'workload': ['rmw'],  # Options: 'rmw', 'scan', 'insert', 'delete', 'mixed'
-        'keys': [k // 8 for k in [2400000, 10000000, 40000000, 80000000]],  # number of keys per partition, 300000, max 15000000
-        'keys_per_transaction': [10],  # used by rmw workload
-        # 'rw_ratio': [100, 0, 95, 50],  # read-only, write-only, read-intensive, write-intensive
-        'rw_ratio': [95],  # read-only, write-only, read-intensive, write-intensive
-        'zipf_theta': [0, 0.3, 0.7, 0.9, 0.99],  # skewness of key access distribution
-        'global_key_space': [True],  # paper configuration; set to False for partitioned sampling
-        'cross_ratio': [0],  # used only when global_key_space is False
-        'use_cxl_trans': [1],
-        'use_output_thread': [0],
-        'migration_policy': ['Clock'],
-        'when_to_move_out': ['OnDemand'],
-        'max_migrated_rows_size': [1024 * 1024 * 200],  # bytes
-        'enable_scc': [1],
-        'scc_mechanism': ['WriteThrough'],
-        'pre_migrate': ['NonPart'],
-        'logging_type': ['CXL_WAL'],
-        'wal_group_commit_time': [10000],  # milliseconds
-        'model_cxl_search_overhead': [0],
-        'time_to_run': [30],  # seconds
-        'time_to_warmup': [10],  # seconds
+
+    result_dir = Path(sys.argv[1]) / "ycsb"
+    print(f"Results directory: {result_dir.resolve()}")
+
+    # Shared execution modes are fixed and documented in common.py. The lists
+    # below are supported sweep dimensions with small evaluated defaults.
+    configs = {
+        # Artifact-level system selector. Evaluated systems are TwoPLPasha,
+        # SundialPasha, XTRA-NHCC, and XTRA.
+        "protocol": ["XTRA"],
+        # Number of already running VMs to use. Figure 10 evaluates 1, 2, 4,
+        # 6, and 8 hosts.
+        "host_num": [8],
+        # Transaction workers per host; the evaluated 4-vCPU VM uses three.
+        "worker_num": [3],
+        # Records per host; evaluated scales use 300K, 1.25M, and 5M.
+        "keys": [300_000],
+        # Supported range is 1--10. Figure 9(a) evaluates 1, 3, 5, 7, and 9;
+        # other Figures use 10.
+        "keys_per_transaction": [10],
+        # Read percentage in [0, 100]; the evaluated values are 50 and 95.
+        "rw_ratio": [95],
+        # Zipf theta is 0 for uniform access and lies in (0, 1) for Zipfian
+        # access; larger values produce more skew.
+        "zipf_theta": [0.7],
+        # True samples every access from the database-wide key space. False
+        # keeps partition locality and enables the supported partitioned mode.
+        "global_key_space": [True],
+        # With partitioned sampling, the percentage (0--100) of transactions
+        # that may select keys from another partition. Must be 0 for global
+        # sampling.
+        "cross_ratio": [0],
+        # Budget in bytes: HCC migrated-row cache for Pasha and Coordination
+        # Directory capacity for XTRA/XTRA-NHCC. Figure 11 also evaluates 100,
+        # 50, and 10 MiB.
+        "hcc_budget_bytes": [200 * MIB],
+        # Durations in seconds. Total duration includes warmup, which must be
+        # shorter than the total duration.
+        "time_to_run": [40],
+        "time_to_warmup": [10],
     }
-    
-    run_experiments(
-        result_dir,
-        tigon_configs,
-        run_remote_txn_overhead_ycsb,
-        "Tigon-TwoPL Experiments",
-        print_ycsb_config,
-        compact_mode=True,
-        benchmark_name="ycsb"
-    )
-    
-    ########### Tigon Experiments END ###########
+
+    description = "Custom YCSB experiments"
+    with ExperimentResultSession(result_dir, description) as result_session:
+        run_experiments(
+            str(result_dir),
+            configs,
+            run_remote_txn_overhead_ycsb,
+            description,
+            compact_mode=True,
+            benchmark_name="ycsb",
+            result_session=result_session,
+        )
 
 
 if __name__ == "__main__":
