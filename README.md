@@ -158,7 +158,7 @@ The raw benchmark log contains an aggregate result line in the following form
 (abbreviated; numbers may differ):
 
 ```text
-Global Stats: total_commit: 1798620 ... P50_latency: 11.8749 us P99_latency: 17.583 us
+Global Stats: total_commit: 1.91638e+06 ... P50_latency: 11 us P99_latency: 16.0416 us
 ```
 
 `total_commit` is the aggregate throughput across all participating hosts, in
