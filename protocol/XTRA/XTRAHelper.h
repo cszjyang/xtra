@@ -152,7 +152,7 @@ class XTRAHelper {
         // Use the cleared record count as cache capacity (matching local DRAM that was freed)
         size_t capacity = cache_capacities[i];
         cxl_address_cache[i] = std::make_unique<ShardedF14Cache_CLOCK<uint64_t, CacheEntry>>(
-            16, capacity, value_size);
+            64, capacity, value_size);
         LOG(INFO) << "Set cache capacity for table " << i << " to " << capacity
                   << " entries (value_size=" << value_size << ")";
       }
@@ -414,8 +414,10 @@ class XTRAHelper {
     // Try cache first
     auto *cache = cxl_address_cache[table_id].get();
     CacheEntry cached_entry;
-    void *cache_value = nullptr;
-    bool cache_hit = cache->get(plain_key, cached_entry, cache_value);
+    using CacheLookupResult =
+        ShardedF14Cache_CLOCK<uint64_t, CacheEntry>::LookupResult;
+    CacheLookupResult cache_result = cache->get(plain_key, cached_entry, dest);
+    bool cache_hit = cache_result != CacheLookupResult::kMiss;
 
     if (cache_hit) {
       cxl_row = cached_entry.address;
@@ -450,10 +452,10 @@ class XTRAHelper {
 
     // Read the data
     if (dest != nullptr) {
-      if (cache_hit && cache_value != nullptr && cached_entry.version == version) {
-        // Fast path: use cached data
-        std::memcpy(dest, cache_value, size);
-      } else {
+      bool use_cached_value =
+          cache_result == CacheLookupResult::kValueCopied &&
+          cached_entry.version == version;
+      if (!use_cached_value) {
         // Slow path: read from CXL
         std::memcpy(dest, src, size);
         // Validate version after reading

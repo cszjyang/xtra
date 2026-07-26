@@ -1171,6 +1171,12 @@ class ShardedF14Cache {
 template <class Key, class Value1>
 class ShardedF14Cache_CLOCK {
  public:
+  enum class LookupResult : uint8_t {
+    kMiss,
+    kMetadataHit,
+    kValueCopied,
+  };
+
   static constexpr uint32_t INVALID_SLOT = 0xFFFFFFFF;
 
   // Bit flags for access_bits array
@@ -1296,26 +1302,28 @@ class ShardedF14Cache_CLOCK {
     return true;
   }
 
-  // Get: Returns Value with Value1 and pointer to cached bytes (nullptr if not cached).
-  // Returns false if key doesn't exist in map.
-  // If dest != nullptr, copies cached bytes to dest (returns false if not cached).
-  bool get(const Key &k, Value1 &v1, void *&v2_ptr) const {
+  // Get the metadata and, when requested, copy cached value bytes while the
+  // cache slot remains protected by the shard lock.
+  LookupResult get(const Key &k, Value1 &v1, void *dest) const {
 #ifndef ENABLE_DATA_CACHE
-    return get(k, v1);
+    return get(k, v1) ? LookupResult::kMetadataHit : LookupResult::kMiss;
 #endif
     auto &s = shardOf(k);
     std::shared_lock<folly::SharedMutex> g(s.mtx);
     auto it = s.map.find(k);
     if (it == s.map.end()) {
-      return false;
+      return LookupResult::kMiss;
     }
     v1 = it->second.v1;
     if (it->second.slot_idx != INVALID_SLOT) {
       // Value bytes are cached - set access bit (lock-free update, benign races)
       setAccessed(const_cast<uint8_t &>(s.access_bits[it->second.slot_idx]));
-      v2_ptr = slotValuePtr(s, it->second.slot_idx);
+      if (dest != nullptr) {
+        std::memcpy(dest, slotValuePtr(s, it->second.slot_idx), value_size_);
+        return LookupResult::kValueCopied;
+      }
     }
-    return true;
+    return LookupResult::kMetadataHit;
   }
 
   // Upsert: Insert or update both Value1 and value bytes.
