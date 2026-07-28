@@ -115,6 +115,7 @@ class ExperimentResultSessionTest(unittest.TestCase):
                 'Motor,2400000,"[1,15]",321,5,10\n',
                 encoding="utf-8",
             )
+            partial_system_orders = []
 
             def benchmark(
                 result_dir: str,
@@ -148,6 +149,15 @@ class ExperimentResultSessionTest(unittest.TestCase):
                     atomic_output=atomic_output,
                 )
                 compact_row_callback({}, result)
+                with (Path(result_dir) / "summary.csv.partial").open(
+                    encoding="utf-8", newline=""
+                ) as partial_summary:
+                    partial_system_orders.append(
+                        [
+                            row["system"]
+                            for row in csv.DictReader(partial_summary)
+                        ]
+                    )
 
             terminal_output = io.StringIO()
             with redirect_stdout(terminal_output):
@@ -219,13 +229,20 @@ class ExperimentResultSessionTest(unittest.TestCase):
             self.assertEqual(len(rows), 9)
             self.assertEqual(
                 [row["system"] for row in rows],
-                ["XTRA"] * 4 + ["XTRA-NHCC"] * 4 + ["Motor"],
+                ["Motor"] + ["XTRA"] * 4 + ["XTRA-NHCC"] * 4,
             )
             self.assertEqual(rows[0]["total_records"], "2400000")
             self.assertEqual(rows[0]["cross_warehouse_pair"], "[1,15]")
-            self.assertEqual(rows[-1]["throughput_txn_per_sec"], "321")
+            self.assertEqual(rows[0]["throughput_txn_per_sec"], "321")
             self.assertNotIn("worker_num", rows[0])
             self.assertNotIn("command", rows[0])
+            self.assertTrue(partial_system_orders)
+            self.assertTrue(
+                all(
+                    "Motor" not in system_order
+                    for system_order in partial_system_orders
+                )
+            )
 
             manifest = json.loads(
                 (result_dir / "manifest.json").read_text(encoding="utf-8")

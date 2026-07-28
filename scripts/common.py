@@ -425,9 +425,9 @@ class ExperimentResultSession:
         with temporary_path.open("w", encoding="utf-8", newline="") as output:
             writer = csv.DictWriter(output, fieldnames=fieldnames)
             writer.writeheader()
-            writer.writerows(self._rows)
             if include_reference:
                 writer.writerows(self._reference_rows)
+            writer.writerows(self._rows)
         temporary_path.replace(self._summary_path)
 
 
