@@ -44,6 +44,15 @@ _ENABLE_SCC = 1
 _SCC_MECHANISM = "WriteThrough"
 _PRE_MIGRATE = "NonPart"
 
+# Figure 12 uses artifact-level system names for the three XTRA data-access
+# configurations. The value uses the existing SCC_MECH position while run.sh
+# maps every configuration to the XTRA runtime protocol.
+_FIGURE12_SCC_MECHANISMS = {
+    "NonTemporal": "NonTemporal",
+    "UnifiedCoherence": "UnifiedCoherence",
+    "DRAMCache": "DRAMCache",
+}
+
 # All evaluated systems use per-worker CXL-backed WAL. EPOCH_LENGTH remains a
 # required run.sh position but is ignored by CXL_WAL.
 _LOGGING_TYPE = "CXL_WAL"
@@ -104,6 +113,11 @@ def _get_source_identity() -> Tuple[str, bool]:
 def _expected_build_mode(system_name: str) -> str:
     """Map the artifact-level system selector to its compiled build mode."""
     return "NHCC" if system_name == "XTRA-NHCC" else "HCC"
+
+
+def _scc_mechanism_for_system(system_name: str) -> str:
+    """Select the validated data-access mechanism for an artifact system."""
+    return _FIGURE12_SCC_MECHANISMS.get(system_name, _SCC_MECHANISM)
 
 
 class BenchmarkRunError(RuntimeError):
@@ -844,11 +858,12 @@ def run_remote_txn_overhead_tpcc(
                 f"{name} cross-warehouse ratio must be an integer from 0 to 100"
             )
 
+    scc_mechanism = _scc_mechanism_for_system(protocol)
     filename = (
         f"tpcc-{protocol}-{host_num}-{worker_num}-{partition_num_per_host}-"
         f"{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-{_MIGRATION_POLICY}-"
         f"{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-{_ENABLE_SCC}-"
-        f"{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
+        f"{scc_mechanism}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
         f"{_MODEL_CXL_SEARCH_OVERHEAD}-"
         f"neworder{neworder_cross_ratio}-payment{payment_cross_ratio}.txt"
     )
@@ -862,7 +877,7 @@ def run_remote_txn_overhead_tpcc(
         _USE_CXL_TRANSPORT, _USE_OUTPUT_THREAD,
         _ENABLE_MIGRATION_OPTIMIZATION, _MIGRATION_POLICY,
         _WHEN_TO_MOVE_OUT, hcc_budget_bytes, _ENABLE_SCC,
-        _SCC_MECHANISM, _PRE_MIGRATE, time_to_run, time_to_warmup,
+        scc_mechanism, _PRE_MIGRATE, time_to_run, time_to_warmup,
         _LOGGING_TYPE, _EPOCH_LENGTH, _MODEL_CXL_SEARCH_OVERHEAD,
         _GATHER_OUTPUTS,
     ]
@@ -918,11 +933,12 @@ def run_remote_txn_overhead_ycsb(
         "" if global_key_space else f"-partitioned-cross{cross_ratio}"
     )
     keys_per_txn_suffix = "" if keys_per_transaction == 10 else f"-kpt{keys_per_transaction}"
+    scc_mechanism = _scc_mechanism_for_system(protocol)
     filename = (
         f"ycsb-{protocol}-{_YCSB_QUERY_TYPE}-{host_num}-{worker_num}-{keys}-"
         f"{rw_ratio}-{zipf_theta}-{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-"
         f"{_MIGRATION_POLICY}-{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-"
-        f"{_ENABLE_SCC}-{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-"
+        f"{_ENABLE_SCC}-{scc_mechanism}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-"
         f"{_EPOCH_LENGTH}-{_MODEL_CXL_SEARCH_OVERHEAD}"
         f"{key_space_suffix}{keys_per_txn_suffix}.txt"
     )
@@ -935,7 +951,7 @@ def run_remote_txn_overhead_ycsb(
         rw_ratio, zipf_theta, cross_ratio, _USE_CXL_TRANSPORT,
         _USE_OUTPUT_THREAD, _ENABLE_MIGRATION_OPTIMIZATION,
         _MIGRATION_POLICY, _WHEN_TO_MOVE_OUT, hcc_budget_bytes,
-        _ENABLE_SCC, _SCC_MECHANISM, _PRE_MIGRATE, time_to_run,
+        _ENABLE_SCC, scc_mechanism, _PRE_MIGRATE, time_to_run,
         time_to_warmup, _LOGGING_TYPE, _EPOCH_LENGTH,
         _MODEL_CXL_SEARCH_OVERHEAD, _GATHER_OUTPUTS,
         keys_per_transaction, str(global_key_space).lower(),
@@ -990,11 +1006,12 @@ def run_remote_txn_overhead_smallbank(
     key_space_suffix = (
         "" if global_key_space else f"-partitioned-cross{cross_ratio}"
     )
+    scc_mechanism = _scc_mechanism_for_system(protocol)
     filename = (
         f"smallbank-{protocol}-{host_num}-{worker_num}-{keys}-{zipf_theta}-"
         f"{_USE_CXL_TRANSPORT}-{_USE_OUTPUT_THREAD}-{_MIGRATION_POLICY}-"
         f"{_WHEN_TO_MOVE_OUT}-{hcc_budget_bytes}-{_ENABLE_SCC}-"
-        f"{_SCC_MECHANISM}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
+        f"{scc_mechanism}-{_PRE_MIGRATE}-{_LOGGING_TYPE}-{_EPOCH_LENGTH}-"
         f"{_MODEL_CXL_SEARCH_OVERHEAD}"
         f"{key_space_suffix}.txt"
     )
@@ -1007,7 +1024,7 @@ def run_remote_txn_overhead_smallbank(
         cross_ratio, _USE_CXL_TRANSPORT, _USE_OUTPUT_THREAD,
         _ENABLE_MIGRATION_OPTIMIZATION, _MIGRATION_POLICY,
         _WHEN_TO_MOVE_OUT, hcc_budget_bytes, _ENABLE_SCC,
-        _SCC_MECHANISM, _PRE_MIGRATE, time_to_run, time_to_warmup,
+        scc_mechanism, _PRE_MIGRATE, time_to_run, time_to_warmup,
         _LOGGING_TYPE, _EPOCH_LENGTH, _MODEL_CXL_SEARCH_OVERHEAD,
         _GATHER_OUTPUTS, str(global_key_space).lower(),
     ]

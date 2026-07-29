@@ -144,6 +144,25 @@ name to `run.sh`, which chooses the appropriate executable. All baselines use
 the unsuffixed HCC executables. No rebuild or redeployment is required when
 switching between `XTRA` and `XTRA-NHCC` experiments.
 
+This branch additionally reproduces the Figure 12 comparison among
+non-temporal access, XTRA's unified coherence, and its optional host-local DRAM
+data cache. Build and deploy the two required HCC variants before running the
+Figure 12 scripts:
+
+```bash
+./scripts/run.sh COMPILE_FIG12_SYNC 8
+```
+
+This command produces the normal HCC executables and the corresponding
+address-cache-only executables with an `_address` suffix. It does not change the
+standard HCC/NHCC build workflow above.
+
+The NonTemporal configuration invalidates each complete protected NHCC range
+and orders subsequent loads after invalidation. This is stricter than the
+implementation used for the submitted-paper measurements and produces a larger
+UnifiedCoherence advantage. The corrected measurements will be reflected in
+the camera-ready paper.
+
 ## Kick-the-Tires Example
 
 The default configuration in `scripts/run_ycsb.py` runs XTRA on the small YCSB
@@ -234,9 +253,21 @@ python3 scripts/fig10_tpcc.py results/paper-run       # About 2 hours
 python3 scripts/fig11_ycsb.py results/paper-run       # About 1 hour
 python3 scripts/fig11_smallbank.py results/paper-run  # About 1 hour
 python3 scripts/fig11_tpcc.py results/paper-run       # About 1 hour
+
+python3 scripts/fig12_ycsb.py results/paper-run       # About 20 minutes
+python3 scripts/fig12_smallbank.py results/paper-run  # About 20 minutes
+python3 scripts/fig12_tpcc.py results/paper-run       # About 20 minutes
 ```
 
-For one complete reproduction of Figures 8--11, use a new result root; all
+After completing Figure 12, restore the standard branch and executables before
+running another AE script:
+
+```bash
+git switch main
+./scripts/run.sh COMPILE_SYNC 8
+```
+
+For one complete reproduction of Figures 8--12, use a new result root; all
 commands above may share it. With `results/paper-run`, for example, Figure 8
 YCSB results are written under `results/paper-run/fig8/ycsb/`.
 

@@ -626,7 +626,7 @@ class CoordDir {
     // Validate or establish Shadow Directory evidence before accessing the range.
     if (size > 0) {
       size_t slot_index = get_slot_index(slot);
-      shadow_dir->ensure_coherent(slot_index, version, node_addr, size);
+      ensure_range_coherent(slot_index, version, node_addr, size);
     }
 
     return version;
@@ -754,7 +754,7 @@ class CoordDir {
 
     // Check cache coherence and register access after acquiring write lock
     if (size > 0) {
-      shadow_dir->ensure_coherent(slot_index, version, node_addr, size);
+      ensure_range_coherent(slot_index, version, node_addr, size);
     }
   }
 
@@ -813,7 +813,7 @@ class CoordDir {
         // Automatically check cache coherence and register access after acquiring write lock
         if (size > 0) {
           size_t slot_index = get_slot_index(slot);
-          shadow_dir->ensure_coherent(slot_index, version, node_addr, size);
+          ensure_range_coherent(slot_index, version, node_addr, size);
         }
 
         return;
@@ -869,9 +869,9 @@ class CoordDir {
     } else {
       // The final release publishes data modifications before clearing ownership.
       version = CoordSlot::makeWord(CoordSlot::getVersion(version) + 1, 0, 0);
-      // Preserve this process's tracking evidence under the newly published version.
+      // Advance this process's tracking evidence when the Shadow Directory is active.
       size_t slot_index = get_slot_index(slot);
-      shadow_dir->advance_shadow_version(slot_index, version);
+      advance_shadow_version(slot_index, version);
       slot->word.store(version, std::memory_order_release);
       // Protected bytes must be published before this release. Delayed slot
       // visibility preserves the older locked state and only causes retries.
@@ -952,6 +952,30 @@ class CoordDir {
   }
 
  private:
+  inline void ensure_range_coherent(size_t slot_index, uint64_t version,
+                                    void *node_addr, size_t size) {
+#if defined(ENABLE_ADDRESS_CACHE) && !defined(ENABLE_DATA_CACHE)
+    if (shadow_dir == nullptr) {
+      // Figure 12's NonTemporal baseline sanitizes every protected NHCC range
+      // at the same CoordDir boundary used by tracked coherence.
+      cxl_invalidate_range_before_read(node_addr, size);
+      return;
+    }
+#endif
+    DCHECK(shadow_dir != nullptr);
+    shadow_dir->ensure_coherent(slot_index, version, node_addr, size);
+  }
+
+  inline void advance_shadow_version(size_t slot_index, uint64_t version) {
+#if defined(ENABLE_ADDRESS_CACHE) && !defined(ENABLE_DATA_CACHE)
+    if (shadow_dir == nullptr) {
+      return;
+    }
+#endif
+    DCHECK(shadow_dir != nullptr);
+    shadow_dir->advance_shadow_version(slot_index, version);
+  }
+
   size_t capacity_;
   size_t num_hosts_;
   boost::interprocess::offset_ptr<CoordSlot> slots_;

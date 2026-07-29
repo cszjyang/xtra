@@ -18,6 +18,7 @@ from common import (  # noqa: E402
     BenchmarkRunError,
     ExperimentResultSession,
     _run_benchmark,
+    _scc_mechanism_for_system,
     run_experiments,
 )
 
@@ -38,6 +39,17 @@ def shell_command(
 
 
 class BenchmarkRunTest(unittest.TestCase):
+    def test_figure12_systems_select_their_data_access_mechanisms(self) -> None:
+        self.assertEqual(
+            _scc_mechanism_for_system("NonTemporal"), "NonTemporal"
+        )
+        self.assertEqual(
+            _scc_mechanism_for_system("UnifiedCoherence"),
+            "UnifiedCoherence",
+        )
+        self.assertEqual(_scc_mechanism_for_system("DRAMCache"), "DRAMCache")
+        self.assertEqual(_scc_mechanism_for_system("XTRA"), "WriteThrough")
+
     def test_atomic_output_is_finalized_after_validation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             output_file = Path(temporary_dir) / "result.txt"

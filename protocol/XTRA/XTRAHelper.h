@@ -136,6 +136,21 @@ class XTRAHelper {
   XTRAHelper(std::size_t host_id, Context context,
              std::vector<std::vector<CXLTableBase *>> &cxl_tbl_vecs)
       : host_id(host_id), context(context), cxl_tbl_vecs(cxl_tbl_vecs) {
+#if defined(ENABLE_ADDRESS_CACHE) && !defined(ENABLE_DATA_CACHE)
+    CHECK(context.scc_mechanism != "DRAMCache")
+        << "DRAMCache requires an XTRA build with data caching enabled";
+#elif defined(ENABLE_DATA_CACHE)
+    CHECK(context.scc_mechanism != "NonTemporal" &&
+          context.scc_mechanism != "UnifiedCoherence")
+        << context.scc_mechanism
+        << " requires the Figure 12 address-cache-only XTRA build";
+#else
+    CHECK(context.scc_mechanism != "NonTemporal" &&
+          context.scc_mechanism != "UnifiedCoherence" &&
+          context.scc_mechanism != "DRAMCache")
+        << context.scc_mechanism << " requires an XTRA cache build";
+#endif
+
     // Defer cache initialization - will be done by set_cache_capacities()
     // after we know the actual record counts from cleared local tables
     cxl_address_cache.resize(cxl_tbl_vecs.size());
@@ -340,7 +355,8 @@ class XTRAHelper {
     std::size_t total_size = sizeof(XTRAMetadataShared) + size;
 
     // OCC read: get version without acquiring write lock
-    uint64_t meta_word = global_coord_dir->readVersionOrRestart(smeta, needRestart, total_size);
+    uint64_t meta_word =
+        global_coord_dir->readVersionOrRestart(smeta, needRestart, total_size);
     if (needRestart)
       return 0;
 
@@ -433,8 +449,8 @@ class XTRAHelper {
     success = false;
 
     // OCC read: get version without acquiring write lock
-    uint64_t meta_word = global_coord_dir->readVersionOrRestart(smeta, needRestart,
-                                                              sizeof(XTRAMetadataShared) + size);
+    uint64_t meta_word = global_coord_dir->readVersionOrRestart(
+        smeta, needRestart, sizeof(XTRAMetadataShared) + size);
     if (needRestart)
       return 0;
 

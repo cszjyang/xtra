@@ -16,8 +16,9 @@ source "$SCRIPT_DIR/utilities.sh"
 
 function print_usage {
         echo "[usage] ./scripts/run.sh COMMAND [ARGUMENTS...]"
-        echo "Commands: TPCC YCSB SmallBank KILL COMPILE COMPILE_SYNC COLLECT_OUTPUTS"
+        echo "Commands: TPCC YCSB SmallBank KILL COMPILE COMPILE_SYNC COMPILE_FIG12_SYNC COLLECT_OUTPUTS"
         echo "Evaluated systems: TwoPLPasha SundialPasha XTRA XTRA-NHCC"
+        echo "Figure 12 XTRA configurations: NonTemporal UnifiedCoherence DRAMCache"
         echo "Inherited Tigon systems outside the validated AE workflow: Sundial TwoPLPashaPhantom TwoPL"
         echo "TPCC: SYSTEM HOST_NUM WORKER_NUM PARTITION_NUM_PER_HOST QUERY_TYPE NEWORDER_REMOTE_ORDER_LINE_PERC PAYMENT_REMOTE_TXN_PERC USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS"
         echo "YCSB: SYSTEM HOST_NUM WORKER_NUM QUERY_TYPE KEYS RW_RATIO ZIPF_THETA CROSS_RATIO USE_CXL_TRANS USE_OUTPUT_THREAD ENABLE_MIGRATION_OPTIMIZATION MIGRATION_POLICY WHEN_TO_MOVE_OUT HW_CC_BUDGET ENABLE_SCC SCC_MECH PRE_MIGRATE TIME_TO_RUN TIME_TO_WARMUP LOGGING_TYPE EPOCH_LEN MODEL_CXL_SEARCH GATHER_OUTPUTS [KEYS_PER_TXN(default=10)] [GLOBAL_KEY_SPACE(default=true)]"
@@ -25,6 +26,7 @@ function print_usage {
         echo "KILL: HOST_NUM"
         echo "COMPILE: None (builds HCC and NHCC)"
         echo "COMPILE_SYNC: HOST_NUM (builds and deploys HCC and NHCC)"
+        echo "COMPILE_FIG12_SYNC: HOST_NUM (builds and deploys Figure 12 HCC variants)"
         echo "COLLECT_OUTPUTS: HOST_NUM"
 }
 
@@ -50,7 +52,7 @@ function select_runtime_configuration {
         esac
 
         case "$SYSTEM_NAME" in
-                SundialPasha|Sundial|TwoPLPasha|TwoPLPashaPhantom|TwoPL|XTRA|XTRA-NHCC)
+                SundialPasha|Sundial|TwoPLPasha|TwoPLPashaPhantom|TwoPL|XTRA|XTRA-NHCC|NonTemporal|UnifiedCoherence|DRAMCache)
                         ;;
                 *)
                         echo "Unsupported system: $SYSTEM_NAME"
@@ -63,6 +65,11 @@ function select_runtime_configuration {
         if [ "$SYSTEM_NAME" = "XTRA-NHCC" ]; then
                 RUNTIME_PROTOCOL=XTRA
                 BENCHMARK_EXECUTABLE="${BASE_EXECUTABLE}_nhcc"
+        elif [ "$SYSTEM_NAME" = "NonTemporal" ] || [ "$SYSTEM_NAME" = "UnifiedCoherence" ]; then
+                RUNTIME_PROTOCOL=XTRA
+                BENCHMARK_EXECUTABLE="${BASE_EXECUTABLE}_address"
+        elif [ "$SYSTEM_NAME" = "DRAMCache" ]; then
+                RUNTIME_PROTOCOL=XTRA
         fi
 }
 
@@ -111,10 +118,33 @@ function build_all_variants {
         echo "HCC and NHCC builds completed successfully."
 }
 
+function validate_figure12_binaries {
+        typeset TARGET
+
+        for TARGET in "${BENCHMARK_TARGETS[@]}"
+        do
+                if [ ! -x "$PROJECT_ROOT/build/hcc/$TARGET" ]; then
+                        echo "Missing HCC executable: build/hcc/$TARGET"
+                        return 1
+                fi
+                if [ ! -x "$PROJECT_ROOT/build/hcc-address/${TARGET}_address" ]; then
+                        echo "Missing HCC address-cache executable: build/hcc-address/${TARGET}_address"
+                        return 1
+                fi
+        done
+}
+
+function build_figure12_variants {
+        build_variant hcc OFF || return 1
+        build_variant hcc-address OFF ADDRESS || return 1
+        validate_figure12_binaries || return 1
+        echo "Figure 12 HCC builds completed successfully."
+}
+
 function kill_prev_exps {
         typeset HOST_NUM=$1
         typeset i=0
-        typeset PROCESS_PATTERN='(^|/)bench_(tpcc|ycsb|smallbank)(_nhcc)?([[:space:]]|$)'
+        typeset PROCESS_PATTERN='(^|/)bench_(tpcc|ycsb|smallbank)(_nhcc|_address|_nhcc_address)?([[:space:]]|$)'
 
         echo "killing previous experiments..."
         for (( i=0; i < $HOST_NUM; ++i ))
@@ -185,6 +215,39 @@ function sync_binaries {
         done
 
         echo "Binary sync completed successfully!"
+}
+
+function sync_figure12_binaries {
+        typeset HOST_NUM=$1
+        typeset TARGET
+        typeset i=0
+
+        validate_figure12_binaries || return 1
+
+        echo "Killing all benchmark processes before sync..."
+        kill_prev_exps "$HOST_NUM" || return 1
+
+        echo "Deleting old Figure 12 binaries..."
+        for TARGET in "${BENCHMARK_TARGETS[@]}"
+        do
+                rm_files_for_vms "$REMOTE_PROJECT_DIR/$TARGET" "$HOST_NUM" || return 1
+                rm_files_for_vms "$REMOTE_PROJECT_DIR/${TARGET}_address" "$HOST_NUM" || return 1
+        done
+
+        echo "Creating XTRA directory..."
+        for (( i=0; i < $HOST_NUM; ++i ))
+        do
+                ssh_command "mkdir -p $REMOTE_PROJECT_DIR" "$i" || return 1
+        done
+
+        echo "Syncing Figure 12 executables..."
+        for TARGET in "${BENCHMARK_TARGETS[@]}"
+        do
+                sync_files "$PROJECT_ROOT/build/hcc/$TARGET" "$REMOTE_PROJECT_DIR/" "$HOST_NUM" || return 1
+                sync_files "$PROJECT_ROOT/build/hcc-address/${TARGET}_address" "$REMOTE_PROJECT_DIR/" "$HOST_NUM" || return 1
+        done
+
+        echo "Figure 12 binary sync completed successfully!"
 }
 
 function print_server_string {
@@ -1125,6 +1188,18 @@ elif [ $RUN_TYPE = "COMPILE_SYNC" ]; then
 
         build_all_variants || exit 1
         sync_binaries "$HOST_NUM" || exit 1
+
+        exit 0
+elif [ $RUN_TYPE = "COMPILE_FIG12_SYNC" ]; then
+        if [ $# != 2 ]; then
+                print_usage
+                exit -1
+        fi
+
+        typeset HOST_NUM=$2
+
+        build_figure12_variants || exit 1
+        sync_figure12_binaries "$HOST_NUM" || exit 1
 
         exit 0
 elif [ $RUN_TYPE = "CI" ]; then

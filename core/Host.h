@@ -538,9 +538,21 @@ class Host {
     }
 
     size_t coord_dir_capacity = context.hw_cc_budget / sizeof(star::CoordSlot);
-    star::shadow_dir = new star::ShadowDir(coord_dir_capacity);
-    LOG(INFO) << "Host " << id << " created process-local Shadow Directory, capacity: "
-              << coord_dir_capacity << " entries (LOCAL DRAM)";
+#if defined(ENABLE_ADDRESS_CACHE) && !defined(ENABLE_DATA_CACHE)
+    const bool use_shadow_dir = context.scc_mechanism != "NonTemporal";
+#else
+    constexpr bool use_shadow_dir = true;
+#endif
+    if (use_shadow_dir) {
+      star::shadow_dir = new star::ShadowDir(coord_dir_capacity);
+      LOG(INFO) << "Host " << id
+                << " created process-local Shadow Directory, capacity: "
+                << coord_dir_capacity << " entries (LOCAL DRAM)";
+    } else {
+      star::shadow_dir = nullptr;
+      LOG(INFO) << "Host " << id
+                << " uses unconditional NHCC range invalidation";
+    }
 
     void *tmp = NULL;
     if (id == 0) {
