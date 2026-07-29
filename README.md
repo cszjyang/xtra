@@ -236,16 +236,16 @@ python3 scripts/fig11_smallbank.py results/paper-run  # About 1 hour
 python3 scripts/fig11_tpcc.py results/paper-run       # About 1 hour
 ```
 
-Figure 12 requires additional compile-time variants and is provided on the
-`figure12-workflow` branch:
+Figure 12 requires additional build variants for its coherence comparison and
+is provided on the `figure12-workflow` branch:
 
 ```bash
 git fetch origin
 git switch figure12-workflow
+./scripts/run.sh COMPILE_FIG12_SYNC 8
 ```
 
-Follow the README on that branch for its build, reproduction, and restoration
-steps.
+The README on that branch lists the Figure 12 scripts and restoration steps.
 
 For one complete reproduction of Figures 8--11, use a new result root; all
 commands above may share it. With `results/paper-run`, for example, Figure 8
