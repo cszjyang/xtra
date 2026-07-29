@@ -69,6 +69,7 @@ function select_runtime_configuration {
 function build_variant {
         typeset VARIANT=$1
         typeset LAMPORT_FAST=$2
+        typeset CACHE_MODE="${3:-FULL}"
         typeset BUILD_DIR="$PROJECT_ROOT/build/$VARIANT"
         typeset JOB_NUM
 
@@ -79,7 +80,8 @@ function build_variant {
 
         echo "Configuring $VARIANT build..."
         cmake -S "$PROJECT_ROOT" -B "$BUILD_DIR" \
-                -DENABLE_LAMPORT_FAST="$LAMPORT_FAST" || return 1
+                -DENABLE_LAMPORT_FAST="$LAMPORT_FAST" \
+                -DCACHE_MODE="$CACHE_MODE" || return 1
 
         echo "Building $VARIANT benchmarks..."
         cmake --build "$BUILD_DIR" --target "${BENCHMARK_TARGETS[@]}" \
