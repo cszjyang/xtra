@@ -243,11 +243,18 @@ is provided on the `figure12-workflow` branch:
 git fetch origin
 git switch figure12-workflow
 ./scripts/run.sh COMPILE_FIG12_SYNC 8
+
+# Run the following Figure 12 reproduction scripts from the figure12-workflow branch.
+python3 scripts/fig12_ycsb.py results/paper-run       # About 20 minutes
+python3 scripts/fig12_smallbank.py results/paper-run  # About 20 minutes
+python3 scripts/fig12_tpcc.py results/paper-run       # About 20 minutes
+
+# Restore the main branch and standard executables after the Figure 12 experiments.
+git switch main
+./scripts/run.sh COMPILE_SYNC 8
 ```
 
-The README on that branch lists the Figure 12 scripts and restoration steps.
-
-For one complete reproduction of Figures 8--11, use a new result root; all
+For one complete reproduction of Figures 8--12, use a new result root; all
 commands above may share it. With `results/paper-run`, for example, Figure 8
 YCSB results are written under `results/paper-run/fig8/ycsb/`.
 
