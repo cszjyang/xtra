@@ -1,8 +1,8 @@
 # XTRA
 
 XTRA is the research prototype for **“XTRA: Unifying Cache Coherence and
-Concurrency Control for Distributed Transactions in a CXL Pod,”** accepted to
-ACM SOSP 2026.
+Concurrency Control for Distributed Transactions in a CXL Pod,”** published in the
+proceedings of ACM SOSP 2026.
 
 XTRA is built on the [Tigon](https://github.com/ut-datasys/tigon) (OSDI 2025)
 codebase. This repository retains Tigon's VM-based CXL-pod infrastructure,
@@ -316,10 +316,24 @@ This repository is distributed under the [Apache License 2.0](LICENSE).
 
 ## Publications
 
-XTRA:
+XTRA ([paper](https://doi.org/10.1145/3830418.3843888)):
 
-> XTRA: Unifying Cache Coherence and Concurrency Control for Distributed
-> Transactions in a CXL Pod. ACM SOSP 2026.
+```bibtex
+@inproceedings{xtra,
+  author = {Zhijun Yang and Yu Hua and Ming Zhang and Menglei Chen and
+            Xumin Chen and Aoyang Tong},
+  title = {{XTRA}: Unifying Cache Coherence and Concurrency Control for
+           Distributed Transactions in a {CXL} Pod},
+  booktitle = {Proceedings of the ACM SIGOPS 32nd Symposium on Operating
+               Systems Principles},
+  series = {SOSP '26},
+  year = {2026},
+  pages = {269--285},
+  publisher = {Association for Computing Machinery},
+  doi = {10.1145/3830418.3843888},
+  url = {https://doi.org/10.1145/3830418.3843888}
+}
+```
 
 Please also cite Tigon and Pasha when using this artifact:
 
