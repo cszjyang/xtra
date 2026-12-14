@@ -3187,6 +3187,31 @@ class BPlusTree {
    */
   bool lookup(const KeyType &key, ValueType &result) { return _lookup(key, result); }
 
+  // Recovery only. After bulk load a static index cannot split or merge.
+  // An unrelated failed writer may own the slot of any node on this path.
+  bool lookupImmutable(const KeyType &key, ValueType &result) {
+    star::cxl_invalidate_range_before_read(&root_, sizeof(root_));
+    NodeBase *node = root_.load();
+    while (node) {
+      star::cxl_invalidate_range_before_read(node, sizeof(NodeMetaData));
+      star::cxl_invalidate_range_before_read(node, node->getSize());
+      if (node->getType() == NodeType::BTreeInner) {
+        auto inner = static_cast<BTreeInner *>(node);
+        node = inner->childAt(inner->lowerBound(key, keyComp_)).get();
+        continue;
+      }
+      auto leaf = static_cast<BTreeLeaf *>(node);
+      auto pos = leaf->lowerBound(key, keyComp_);
+      if (pos >= leaf->getCount() || keyComp_(leaf->keys_[pos], key) != 0) {
+        return false;
+      }
+      result = leaf->values_[pos];
+      return true;
+    }
+    return false;
+  }
+
+
   /**
    * find key and all its corresponding values
    * return true if key exists

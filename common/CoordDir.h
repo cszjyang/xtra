@@ -547,6 +547,38 @@ class CoordDir {
   // Basic Utility Functions
   // ============================================================================
 
+  size_t capacity() const { return capacity_; }
+
+  CoordSlot *slot_at(size_t index) const {
+    CHECK_LT(index, capacity_);
+    return slots_.get() + index;
+  }
+
+  template <class Visitor>
+  void scan_held_slots(uint32_t failed_host, uint32_t workers_per_host, Visitor visit) const {
+    const uint32_t first = failed_host * workers_per_host + 1;
+    for (size_t index = 0; index < capacity_; ++index) {
+      auto word = slots_.get()[index].word.load(std::memory_order_acquire);
+      auto writer = CoordSlot::getWriterId(word);
+      if (writer >= first && writer < first + workers_per_host) {
+        visit(writer - first, index, word);
+      }
+    }
+  }
+
+  // HCC recovery retains the failed writer until this exact snapshot is released.
+  bool abort_unlock(size_t index, uint64_t expected) {
+    CHECK(CoordSlot::isLocked(expected));
+    auto desired = CoordSlot::makeWord(CoordSlot::getVersion(expected), 0, 0);
+    return slot_at(index)->word.compare_exchange_strong(expected, desired);
+  }
+
+  bool redo_unlock(size_t index, uint64_t expected) {
+    CHECK(CoordSlot::isLocked(expected));
+    auto desired = CoordSlot::makeWord(CoordSlot::getVersion(expected) + 1, 0, 0);
+    return slot_at(index)->word.compare_exchange_strong(expected, desired);
+  }
+
   static inline uint64_t hash_core(uint64_t key) {
     // MurmurHash3 64-bit finalizer
     key ^= key >> 33;
@@ -559,7 +591,7 @@ class CoordDir {
 
   inline CoordSlot *get_slot(void *node_addr, uint64_t &version) {
     uint64_t offset;
-    bool success = cxlalloc_pointer_to_offset(node_addr, &offset);
+    bool success = CXLMemory::pointer_to_offset(node_addr, &offset);
     CHECK(success) << "Coordination Directory objects must reside in CXL shared memory";
 
     uint64_t hash = hash_core(offset);

@@ -22,6 +22,7 @@ DEFINE_int32(group_time, 10, "group commit frequency");
 DEFINE_int32(batch_flush, 50, "batch flush");
 DEFINE_int32(sleep_time, 100, "retry sleep time");
 DEFINE_string(protocol, "Scar", "transaction protocol");
+DEFINE_bool(host_recovery, false, "Recover externally fenced XTRA hosts using CXL WAL");
 DEFINE_string(replica_group, "1,3", "calvin replica group");
 DEFINE_string(lock_manager, "1,1", "calvin lock manager");
 DEFINE_bool(read_on_replica, false, "read from replicas");
@@ -145,6 +146,13 @@ inline void validate_pasha_configuration(const std::string &protocol,
 }  // namespace star
 
 #define SETUP_CONTEXT(context)                                                  \
+  if (FLAGS_host_recovery && (FLAGS_protocol != "XTRA" || ENABLE_LAMPORT_FAST ||\
+                              FLAGS_lotus_checkpoint != 1 ||                    \
+                              (!FLAGS_log_path.empty() && FLAGS_wal_group_commit_time))) {\
+    LOG(ERROR) << "Host recovery requires HCC XTRA with --lotus_checkpoint=1 "  \
+                  "and no group commit logger";                                 \
+    return EXIT_FAILURE;                                                        \
+  }                                                                             \
   star::validate_build_mode(FLAGS_protocol);                                   \
   star::validate_pasha_configuration(FLAGS_protocol, FLAGS_migration_policy,    \
                                      FLAGS_when_to_move_out);                   \
@@ -160,6 +168,7 @@ inline void validate_pasha_configuration(const std::string &protocol,
   context.group_time = FLAGS_group_time;                                        \
   context.batch_flush = FLAGS_batch_flush;                                      \
   context.sleep_time = FLAGS_sleep_time;                                        \
+  context.host_recovery = FLAGS_host_recovery;                                  \
   context.protocol = FLAGS_protocol;                                            \
   context.replica_group = FLAGS_replica_group;                                  \
   context.lock_manager = FLAGS_lock_manager;                                    \
