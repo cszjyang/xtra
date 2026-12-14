@@ -4,6 +4,8 @@ XTRA is the research prototype for **“XTRA: Unifying Cache Coherence and
 Concurrency Control for Distributed Transactions in a CXL Pod,”** published in the
 proceedings of ACM SOSP 2026.
 
+`main` is the recommended branch for running and evaluating XTRA (the archived `sosp26-ae` tag preserves the original SOSP '26 artifact evaluation snapshot).
+
 XTRA is built on the [Tigon](https://github.com/ut-datasys/tigon) (OSDI 2025)
 codebase. This repository retains Tigon's VM-based CXL-pod infrastructure,
 benchmark framework, and the Tigon and Sundial-CXL baselines used in our
@@ -294,6 +296,16 @@ entries. Shared execution modes are fixed for the validated workflow and
 documented in [`scripts/common.py`](scripts/common.py). Use the Python workload
 scripts rather than the positional `scripts/run.sh` interface for custom
 experiments.
+
+### Host Failure Recovery
+
+```bash
+python3 scripts/eval_host_recovery.py --mode multiproc --output /tmp/xtra-recovery-local
+python3 scripts/eval_host_recovery.py --mode vm --output /tmp/xtra-recovery-vm
+```
+
+For quick single-machine multi-process testing without VMs, set `CXL_BACKEND=shm` (optionally `CXL_SHM_NAME` and `CXL_MEM_SIZE`).
+Full cross-host evaluation uses the default `ivshmem` 8-VM setup. See [docs/host-recovery.md](docs/host-recovery.md) for details.
 
 ## Provenance and License
 
