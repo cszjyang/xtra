@@ -326,7 +326,7 @@ class GroupCommitLogger : public WALLogger {
   Percentile<uint64_t> sync_batch_bytes;
 };
 
-struct LogBuffer {
+struct alignas(4096) LogBuffer {
   static constexpr uint64_t max_buffer_size = 1024 * 1024 * 4;
 
   char buffer[max_buffer_size];

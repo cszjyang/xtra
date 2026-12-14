@@ -2608,6 +2608,8 @@ class BPlusTree {
     int restartCount = 0;
     int leavesTraversed = 0;
     KeyType lowKey = startKey;
+    // A retry must not repeat callbacks already delivered to the caller.
+    bool exclusive = false;
   restart_occ:
     if (restartCount++)
       yield(restartCount);
@@ -2663,6 +2665,7 @@ class BPlusTree {
     }
 
     unsigned pos = leaf->lowerBound(lowKey, keyComp_);
+    if (exclusive && pos < leaf->getCount() && keyComp_(leaf->keys_[pos], lowKey) == 0) ++pos;
 
     bool quit = false;
     BTreeLeaf *nextLeaf = leaf->next_;
@@ -2689,6 +2692,8 @@ class BPlusTree {
                   static_cast<void *>(leaf), star::INVALID_VERSION);
         return;
       }
+      lowKey = leaf->keys_[p];
+      exclusive = true;
     }
 
     // Final validation of the leaf version
@@ -2717,7 +2722,10 @@ class BPlusTree {
         goto restart_occ;
       }
       if (nextLeaf->getCount() > 0) {
-        lowKey = nextLeaf->keys_[0];
+        if (keyComp_(nextLeaf->keys_[0], lowKey) > 0) {
+          lowKey = nextLeaf->keys_[0];
+          exclusive = false;
+        }
       } else {
         quit = true;
       }
@@ -2743,6 +2751,8 @@ class BPlusTree {
     int restartCount = 0;
     int leavesTraversed = 0;
     KeyType lowKey = startKey;
+    // A retry must not repeat callbacks already delivered to the caller.
+    bool exclusive = false;
   restart:
     if (restartCount++)
       yield(restartCount);
@@ -2799,6 +2809,7 @@ class BPlusTree {
     }
 
     unsigned pos = leaf->lowerBound(lowKey, keyComp_);
+    if (exclusive && pos < leaf->getCount() && keyComp_(leaf->keys_[pos], lowKey) == 0) ++pos;
 
     bool quit = false;
     BTreeLeaf *nextLeaf = leaf->next_;
@@ -2810,6 +2821,8 @@ class BPlusTree {
         quit = true;
         break;
       }
+      lowKey = leaf->keys_[p];
+      exclusive = true;
     }
     node->writeUnlock();
     leavesTraversed++;
@@ -2819,7 +2832,10 @@ class BPlusTree {
         goto restart;
       }
       if (nextLeaf->getCount() > 0) {
-        lowKey = nextLeaf->keys_[0];
+        if (keyComp_(nextLeaf->keys_[0], lowKey) > 0) {
+          lowKey = nextLeaf->keys_[0];
+          exclusive = false;
+        }
       } else {
         quit = true;
       }
@@ -2845,6 +2861,8 @@ class BPlusTree {
     int restartCount = 0;
     int leavesTraversed = 0;
     KeyType lowKey = startKey;
+    // A retry must not repeat callbacks already delivered to the caller.
+    bool exclusive = false;
   restart:
     if (restartCount++)
       yield(restartCount);
@@ -2901,6 +2919,7 @@ class BPlusTree {
     }
 
     unsigned pos = leaf->lowerBound(lowKey, keyComp_);
+    if (exclusive && pos < leaf->getCount() && keyComp_(leaf->keys_[pos], lowKey) == 0) ++pos;
 
     bool quit = false;
     BTreeLeaf *nextLeaf = leaf->next_;
@@ -2911,6 +2930,8 @@ class BPlusTree {
         quit = true;
         break;
       }
+      lowKey = leaf->keys_[p];
+      exclusive = true;
     }
     // node->writeUnlock();
     leavesTraversed++;
@@ -2920,7 +2941,10 @@ class BPlusTree {
         goto restart;
       }
       if (nextLeaf->getCount() > 0) {
-        lowKey = nextLeaf->keys_[0];
+        if (keyComp_(nextLeaf->keys_[0], lowKey) > 0) {
+          lowKey = nextLeaf->keys_[0];
+          exclusive = false;
+        }
       } else {
         quit = true;
       }

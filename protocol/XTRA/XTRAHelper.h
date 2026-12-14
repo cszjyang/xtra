@@ -375,7 +375,8 @@ class XTRAHelper {
   // - Handles Coordination Directory slot collisions owned by this thread
   bool remote_try_write_lock(char *row, std::size_t size,
                              uint64_t expected_meta_word,
-                             bool &owns_coord_slot) {
+                             bool &owns_coord_slot, bool allow_invalid = false,
+                             uint64_t *locked_meta_word = nullptr) {
     XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(row);
     std::size_t total_size = sizeof(XTRAMetadataShared) + size;
 
@@ -389,8 +390,8 @@ class XTRAHelper {
     if (needRestart)
       return false;
 
-    // Check row validity after acquiring the lock.
-    if (!smeta->is_valid()) {
+    // Only the transaction reserving an insert can lock an invalid placeholder.
+    if (!allow_invalid && !smeta->is_valid()) {
       if (owns_coord_slot) {
         global_coord_dir->writeUnlockAbort(smeta);
         owns_coord_slot = false;
@@ -398,6 +399,9 @@ class XTRAHelper {
       return false;
     }
 
+    if (locked_meta_word) {
+      *locked_meta_word = meta_word;
+    }
     return true;
   }
 
@@ -483,11 +487,12 @@ class XTRAHelper {
   // Uses cached cxl_row address from execution phase for efficiency
   bool remote_try_write_lock(std::size_t table_id, std::size_t partition_id,
                              char *cxl_row, uint64_t expected_meta_word,
-                             bool &owns_coord_slot) {
+                             bool &owns_coord_slot, bool allow_invalid = false,
+                             uint64_t *locked_meta_word = nullptr) {
     CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
     std::size_t size = target_cxl_table->value_size();
     return remote_try_write_lock(cxl_row, size, expected_meta_word,
-                                 owns_coord_slot);
+                                 owns_coord_slot, allow_invalid, locked_meta_word);
   }
 
   // Release write lock and update meta_word on local table (non-shared table only)
@@ -566,7 +571,8 @@ class XTRAHelper {
 
     // Validate the leaf's CoordSlot snapshot selected by its CXL address.
     bool needRestart = false;
-    global_coord_dir->validateVersionOrRestart(leaf_node, expected_version, needRestart);
+    global_coord_dir->validateVersionOrRestart(leaf_node, expected_version, needRestart,
+                                               CoordDir::Domain::Index);
     return !needRestart;
   }
 

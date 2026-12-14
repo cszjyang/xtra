@@ -243,6 +243,11 @@ class SundialPasha {
 
     for (auto i = 0u; i < writeSet.size(); i++) {
       auto &writeKey = writeSet[i];
+      // Update scans lock each row during execution and carry its lease directly.
+      if (writeKey.get_write_lock_bit()) {
+        txn.commit_ts = std::max(txn.commit_ts, writeKey.get_rts() + 1);
+        continue;
+      }
       auto tableId = writeKey.get_table_id();
       auto partitionId = writeKey.get_partition_id();
       auto table = db.find_table(tableId, partitionId);

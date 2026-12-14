@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <sstream>
 #include <thread>
 
 #include "core/Partitioner.h"
@@ -252,6 +253,15 @@ class TwoPLPasha {
         }
       }
 
+      // Without next-key locking only local scan updates acquire row locks.
+      for (const auto &scan : txn.scanSet) {
+        if (scan.get_request_type() != TwoPLPashaRWKey::SCAN_FOR_UPDATE) continue;
+        auto &rows = *static_cast<std::vector<ITable::row_entity> *>(scan.get_scan_res_vec());
+        for (auto &row : rows) {
+          TwoPLPashaHelper::write_lock_release(*row.meta);
+        }
+      }
+
       // rollback deletes - just release the write locks
       auto &deleteSet = txn.deleteSet;
 
@@ -346,7 +356,7 @@ class TwoPLPasha {
       return false;
     }
 
-    uint64_t cur_global_epoch = txn.get_logger()->get_global_epoch();
+    uint64_t cur_global_epoch = txn.get_logger() ? txn.get_logger()->get_global_epoch() : 0;
 
     {
       ScopedTimer t([&, this](uint64_t us) { txn.record_commit_prepare_time(us); });
@@ -368,7 +378,18 @@ class TwoPLPasha {
 
     {
       // don't write commit log record for read-only transactions
-      if (txn.writeSet.size() != 0 || txn.insertSet.size() != 0 || txn.deleteSet.size() != 0) {
+      auto writes_rows = [](const TwoPLPashaRWKey &scan) {
+        auto type = scan.get_request_type();
+        if (type != TwoPLPashaRWKey::SCAN_FOR_UPDATE && type != TwoPLPashaRWKey::SCAN_FOR_DELETE) {
+          return false;
+        }
+        auto *rows = static_cast<const std::vector<ITable::row_entity> *>(scan.get_scan_res_vec());
+        return !rows->empty();
+      };
+      const bool has_writes = !txn.writeSet.empty() || !txn.insertSet.empty() ||
+                              !txn.deleteSet.empty() ||
+                              std::any_of(txn.scanSet.begin(), txn.scanSet.end(), writes_rows);
+      if (has_writes) {
         ScopedTimer t([&, this](uint64_t us) { txn.record_commit_persistence_time(us); });
         // Persist commit record
         if (txn.get_logger()) {
@@ -469,7 +490,6 @@ class TwoPLPasha {
         auto table = db.find_table(tableId, partitionId);
         std::vector<ITable::row_entity> &scan_results =
             *reinterpret_cast<std::vector<ITable::row_entity> *>(scanKey.get_scan_res_vec());
-        DCHECK(scan_results.size() > 0);
 
         if (partitioner.has_master_partition(partitionId)) {
           for (auto i = 0u; i < scan_results.size(); i++) {
@@ -668,43 +688,21 @@ class TwoPLPasha {
       }
     }
 
-    if (this->context.enable_phantom_detection == true) {
-      // apply writes for "scan for update"
-      for (auto i = 0u; i < scanSet.size(); i++) {
-        auto &scanKey = scanSet[i];
-        auto tableId = scanKey.get_table_id();
-        auto partitionId = scanKey.get_partition_id();
-        auto table = db.find_table(tableId, partitionId);
-        std::vector<ITable::row_entity> &scan_results =
-            *reinterpret_cast<std::vector<ITable::row_entity> *>(scanKey.get_scan_res_vec());
-
-        // write
-        // Now it actually write data in place, note that the dest and src are the same pointer
-        if (scanKey.get_request_type() == TwoPLPashaRWKey::SCAN_FOR_UPDATE) {
-          if (partitioner.has_master_partition(partitionId)) {
-            for (auto i = 0u; i < scan_results.size(); i++) {
-              auto key = reinterpret_cast<const void *>(scan_results[i].key);
-              auto value = scan_results[i].data;
-              auto value_size = table->value_size();
-              std::tuple<MetaDataType *, void *> row =
-                  std::make_tuple(scan_results[i].meta, scan_results[i].data);
-              DCHECK(std::get<0>(row) != nullptr && std::get<1>(row) != nullptr);
-              twopl_pasha_global_helper->update(row, value, value_size);
-            }
-          } else {
-            for (auto i = 0u; i < scan_results.size(); i++) {
-              char *cxl_row = reinterpret_cast<char *>(scan_results[i].meta);
-              TwoPLPashaMetadataShared *smeta =
-                  reinterpret_cast<TwoPLPashaMetadataShared *>(cxl_row);
-              auto value_size = table->value_size();
-              twopl_pasha_global_helper->remote_update(cxl_row, smeta->get_scc_data()->data,
-                                                       value_size);
-            }
-          }
+    // Install private images while the scan still owns all its write locks.
+    for (const auto &scan : scanSet) {
+      if (scan.get_request_type() != TwoPLPashaRWKey::SCAN_FOR_UPDATE) continue;
+      auto partitionId = scan.get_partition_id();
+      auto &rows = *static_cast<std::vector<ITable::row_entity> *>(scan.get_scan_res_vec());
+      if (partitioner.has_master_partition(partitionId)) {
+        for (auto &row : rows) {
+          twopl_pasha_global_helper->update({row.meta, row.source}, row.data, row.row_size);
+        }
+      } else {
+        for (auto &row : rows) {
+          twopl_pasha_global_helper->remote_update(reinterpret_cast<char *>(row.meta), row.data,
+                                                   row.row_size);
         }
       }
-    } else {
-      // do nothing
     }
   }
 
@@ -718,31 +716,33 @@ class TwoPLPasha {
   }
 
   void write_redo_logs_for_commit(TransactionType &txn, uint64_t cur_global_epoch) {
-    // Redo logging for updates
-    auto &writeSet = txn.writeSet;
-    for (size_t i = 0; i < writeSet.size(); ++i) {
-      auto &writeKey = writeSet[i];
-      auto tableId = writeKey.get_table_id();
-      auto partitionId = writeKey.get_partition_id();
+    // Point and scan updates share the same redo format.
+    auto log_update = [&](const TwoPLPashaRWKey &item, uint64_t tid, const void *key,
+                          const void *value) {
+      auto tableId = item.get_table_id();
+      auto partitionId = item.get_partition_id();
       auto table = db.find_table(tableId, partitionId);
-      auto key_size = table->key_size();
-      auto value_size = table->value_size();
-      auto key = writeKey.get_key();
-      auto value = writeKey.get_value();
-      auto tid = writeKey.get_tid();
       DCHECK(key);
       DCHECK(value);
       std::ostringstream ss;
-
-      int log_type = 0;  // 0 stands for update
+      int log_type = 0;
       uint64_t epoch_version = generate_epoch_version(tid, cur_global_epoch);
       ss << log_type << tableId << partitionId << epoch_version
-         << std::string((char *)key, key_size) << std::string((char *)value, value_size);
+         << std::string(static_cast<const char *>(key), table->key_size())
+         << std::string(static_cast<const char *>(value), table->value_size());
       auto output = ss.str();
       txn.get_logger()->write(output.c_str(), output.size(), false, txn.startTime);
+    };
+    for (const auto &item : txn.writeSet) {
+      log_update(item, item.get_tid(), item.get_key(), item.get_value());
     }
-
-    // TODO: write log records for scan_for_update
+    for (const auto &scan : txn.scanSet) {
+      if (scan.get_request_type() != TwoPLPashaRWKey::SCAN_FOR_UPDATE) continue;
+      auto &rows = *static_cast<std::vector<ITable::row_entity> *>(scan.get_scan_res_vec());
+      for (const auto &row : rows) {
+        log_update(scan, row.version, row.key, row.data);
+      }
+    }
 
     // Redo logging for inserts
     auto &insertSet = txn.insertSet;
@@ -875,21 +875,21 @@ class TwoPLPasha {
           }
         }
       }
+    }
 
-      // release locks in the scan set
+    if (!txn.scanSet.empty()) {
       auto &scanSet = txn.scanSet;
 
       for (auto i = 0u; i < scanSet.size(); i++) {
         // release read locks in the scanSet
         auto &scanKey = scanSet[i];
-        auto tableId = scanKey.get_table_id();
+        if (!context.enable_phantom_detection &&
+            scanKey.get_request_type() != TwoPLPashaRWKey::SCAN_FOR_UPDATE) continue;
         auto partitionId = scanKey.get_partition_id();
-        auto table = db.find_table(tableId, partitionId);
         std::vector<ITable::row_entity> &scan_results =
             *reinterpret_cast<std::vector<ITable::row_entity> *>(scanKey.get_scan_res_vec());
 
         // release the next row
-        DCHECK(scanKey.get_next_row_locked() == true);
         if (scanKey.get_next_row_locked() == true) {
           if (partitioner.has_master_partition(partitionId)) {
             auto next_row_entity = scanKey.get_next_row_entity();
@@ -942,21 +942,13 @@ class TwoPLPasha {
             }
           }
         } else if (scanKey.get_request_type() == TwoPLPashaRWKey::SCAN_FOR_UPDATE) {
-          // release write locks for updates
-          if (partitioner.has_master_partition(partitionId)) {
-            for (auto i = 0u; i < scan_results.size(); i++) {
-              auto key = reinterpret_cast<const void *>(scan_results[i].key);
-              std::atomic<uint64_t> *meta = scan_results[i].meta;
-              DCHECK(meta != nullptr);
-              // TODO: update epoch-version
-              TwoPLPashaHelper::write_lock_release(*meta);
-            }
-          } else {
-            for (auto i = 0u; i < scan_results.size(); i++) {
-              char *cxl_row = reinterpret_cast<char *>(scan_results[i].meta);
-              DCHECK(cxl_row != nullptr);
-              // TODO: update epoch-version
-              TwoPLPashaHelper::remote_write_lock_release(cxl_row);
+          for (const auto &row : scan_results) {
+            auto version = generate_epoch_version(row.version, cur_global_epoch);
+            if (partitioner.has_master_partition(partitionId)) {
+              twopl_pasha_global_helper->write_lock_release(*row.meta, row.row_size, version);
+            } else {
+              twopl_pasha_global_helper->remote_write_lock_release(
+                  reinterpret_cast<char *>(row.meta), row.row_size, version);
             }
           }
         } else if (scanKey.get_request_type() == TwoPLPashaRWKey::SCAN_FOR_INSERT) {
@@ -984,8 +976,6 @@ class TwoPLPasha {
           DCHECK(0);
         }
       }
-    } else {
-      // do nothing
     }
   }
 

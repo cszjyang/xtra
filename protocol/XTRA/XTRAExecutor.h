@@ -127,6 +127,8 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
   ~XTRAExecutor() = default;
 
   void setupHandlers(TransactionType &txn) override {
+    scan_images.reset();
+    txn.scan_values = &scan_images;
     // OCC Execution Phase Handler:
     // All reads (including search_for_update) use optimistic reads without locking.
     // The version is recorded for later validation, and CXL row addresses are cached
@@ -208,6 +210,7 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
       const void *max_key = scanKey.get_scan_max_key();
       uint64_t limit = scanKey.get_scan_limit();
       int type = scanKey.get_request_type();
+      const bool for_update = type == XTRAScanKey::SCAN_FOR_UPDATE;
       void *results = scanKey.get_scan_res_vec();
       bool lock_next_row = this->context.enable_phantom_detection && (type != XTRAScanKey::SCAN_FOR_READ);
 
@@ -285,14 +288,15 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
 
           // OCC read: get version without locking
           bool read_success = false;
+          auto *image = for_update ? txn.scan_values->allocate(table->value_size()) : nullptr;
           uint64_t version = xtra_global_helper->remote_occ_read(
-              reinterpret_cast<char *>(cxl_row), nullptr, table->value_size(), read_success);
+              reinterpret_cast<char *>(cxl_row), image, table->value_size(), read_success);
 
           if (read_success) {
             // Record tuple with its version for later validation
             ITable::row_entity cur_row(key, table->key_size(),
                                        reinterpret_cast<ITable::MetaDataType *>(cxl_row),
-                                       reinterpret_cast<XTRAMetadataShared *>(cxl_row)->data,
+                                       image ? image : static_cast<XTRAMetadataShared *>(cxl_row)->data,
                                        table->value_size(), version);
             scan_results.push_back(cur_row);
             return false;  // Continue scan
@@ -371,13 +375,17 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
           // OCC read: get version without locking
           std::tuple<ITable::MetaDataType *, void *> row_tuple(meta_ptr, data_ptr);
           bool read_success = false;
+          auto *image = for_update ? txn.scan_values->allocate(table->value_size()) : nullptr;
           uint64_t version = xtra_global_helper->local_occ_read(
-              row_tuple, nullptr, table->value_size(), read_success, this->n_local_cxl_access);
+              row_tuple, image, table->value_size(), read_success, this->n_local_cxl_access);
 
           if (read_success) {
             // Record tuple with its version for later validation
             ITable::row_entity cur_row(key, table->key_size(), meta_ptr, data_ptr,
                                        table->value_size(), version);
+            if (image) {
+              cur_row.data = image;
+            }
             scan_results.push_back(cur_row);
             return false;  // Continue scan
           } else {
@@ -410,6 +418,9 @@ class XTRAExecutor : public Executor<Workload, XTRA<typename Workload::DatabaseT
       return this->db.find_table(tableId, partitionId);
     };
     txn.set_logger(this->logger);
-  };
+  }
+
+ private:
+  ScanBuffer scan_images;
 };
 }  // namespace star

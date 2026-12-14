@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/Operation.h"
+#include "common/ScanBuffer.h"
 #include "common/WALLogger.h"
 #include "core/Defs.h"
 #include "core/Partitioner.h"
@@ -110,6 +111,7 @@ class SundialPashaTransaction {
   }
 
   void reset() {
+    if (scan_values) scan_values->reset();
     pendingResponses = 0;
     network_size = 0;
     commit_phase_request_size = 0;
@@ -463,6 +465,7 @@ class SundialPashaTransaction {
   std::size_t ith_replica;
   Operation operation;
   std::vector<SundialPashaRWKey> readSet, writeSet, scanSet, insertSet, deleteSet;
+  ScanBuffer *scan_values = nullptr;
   WALLogger *logger = nullptr;
   uint64_t txn_random_seed_start = 0;
   uint64_t transaction_id = 0;

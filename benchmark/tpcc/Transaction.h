@@ -813,10 +813,8 @@ class Delivery : public Transaction {
       }
       t_local_work.reset();
 
-      if (storage->new_order_scan_results[D_ID - 1].size() == 0) {
-        // We are not supposed to abort here, since this case is allowed by the spec.
-        // But there is probably something wrong, so I just abort.
-        CHECK(0);
+      if (storage->new_order_scan_results[D_ID - 1].empty()) {
+        // This district has no outstanding order to deliver.
         return TransactionResult::READY_TO_COMMIT;
       }
 
@@ -881,13 +879,8 @@ class Delivery : public Transaction {
       }
       t_local_work.reset();
 
-      uint64_t sum_ol_amount = 0;
-      for (int i = 0; i < storage->order_line_scan_results[D_ID - 1].size(); i++) {
-        storage->order_line_values[D_ID - 1][i].OL_DELIVERY_D = Time::now();
-        sum_ol_amount += storage->order_line_values[D_ID - 1][i].OL_AMOUNT;
-      }
-
-      storage->customer_value[D_ID - 1].C_BALANCE += sum_ol_amount;
+      storage->customer_value[D_ID - 1].C_BALANCE +=
+          storage->deliver_order_lines(D_ID - 1, OL_DELIVERY_D);
       storage->customer_value[D_ID - 1].C_DELIVERY_CNT++;
     }
 

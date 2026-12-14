@@ -87,7 +87,7 @@ class XTRA {
     // ==================== 1. Rollback Inserts ====================
     rollback_inserts(txn);
 
-    // ==================== 2. Release Write Locks from ReadSet and ScanSet ====================
+    // Release all acquired write locks without advancing their versions.
     release_lock(txn, false);
   }
 
@@ -205,9 +205,8 @@ class XTRA {
         if (xtra_global_helper->is_table_in_cxl(tableId)) {
           for (auto i = 0u; i < scan_results.size(); i++) {
             char *cxl_row = reinterpret_cast<char *>(scan_results[i].meta);
-            XTRAMetadataShared *smeta = reinterpret_cast<XTRAMetadataShared *>(cxl_row);
             auto value_size = table->value_size();
-            xtra_global_helper->remote_update(cxl_row, smeta->data, value_size);
+            xtra_global_helper->remote_update(cxl_row, scan_results[i].data, value_size);
             needs_remote_fence = true;
           }
         } else {
@@ -217,14 +216,13 @@ class XTRA {
             auto value = scan_results[i].data;
             auto value_size = table->value_size();
             std::tuple<MetaDataType *, void *> row =
-                std::make_tuple(scan_results[i].meta, scan_results[i].data);
+                std::make_tuple(scan_results[i].meta, scan_results[i].source);
             DCHECK(std::get<0>(row) != nullptr && std::get<1>(row) != nullptr);
             xtra_global_helper->update(row, value, value_size);
           }
         }
       } else if (requestType == XTRAScanKey::SCAN_FOR_DELETE) {
         DCHECK(scanKey.get_processed() == true);
-        DCHECK(scan_results.size() > 0);
 
         if (xtra_global_helper->is_table_in_cxl(tableId)) {
           for (auto &row : scan_results) {
@@ -535,6 +533,21 @@ class XTRA {
         }
       }
     }
+
+    // Publish the same version recorded in the WAL. Colliding inserts share
+    // one release, even if an earlier entry has already unlocked the slot.
+    for (auto &insertKey : txn.insertSet) {
+      if (!insertKey.get_write_lock_bit()) {
+        continue;
+      }
+      auto *row = insertKey.get_cached_cxl_row();
+      DCHECK(row != nullptr);
+      const auto version = inc_version ? next_version(CoordSlot::getVersion(insertKey.get_meta_word()))
+                                       : INVALID_VERSION;
+      xtra_global_helper->remote_write_lock_release(
+          row, version, insertKey.get_table_id(), insertKey.get_partition_id(),
+          insertKey.get_key(), insertKey.get_value(), insertKey.get_coord_slot_owner_bit());
+    }
   }
 
  private:
@@ -636,6 +649,23 @@ class XTRA {
       }
       insertKey.set_processed();
 
+      if (is_cxl) {
+        bool owns_coord_slot = false;
+        uint64_t locked_word;
+        if (!xtra_global_helper->remote_try_write_lock(
+                table_id, partition_id, insertKey.get_cached_cxl_row(), INVALID_VERSION,
+                owns_coord_slot, /*allow_invalid=*/true, &locked_word)) {
+          txn.set_abort_reason(AbortReason::WRITE_LOCK_FAIL, table_id, partition_id);
+          txn.abort_lock = true;
+          return false;
+        }
+        insertKey.set_meta_word(locked_word);
+        insertKey.set_write_lock_bit();
+        if (owns_coord_slot) {
+          insertKey.set_coord_slot_owner_bit();
+        }
+      }
+
       // Rebase only an exact non-split change to a leaf observed by this
       // transaction. Splits retry because the new leaf may cover the predicate.
       if (track_leaf_version_change &&
@@ -729,6 +759,13 @@ class XTRA {
       }
     }
 
+    // Reserve before taking scan and next-key locks. On a slot collision the
+    // insert must own the release, since a gap lock alone skips the version bump.
+    // Failed validation removes the still-invisible placeholders in abort().
+    if (!reserve_inserts(txn)) {
+      return false;
+    }
+
     // ==================== Phase 1b: Lock ScanSet Tuples ====================
     // For range write scans (UPDATE/INSERT/DELETE), acquire write locks on
     // scanned tuples and the next-key (if recorded) before validation.
@@ -788,15 +825,6 @@ class XTRA {
           scanKey.set_next_row_locked();
         }
       }
-    }
-
-    // Reserve invalid placeholders before OCC validation so concurrent scans
-    // cannot validate an absence that this transaction is about to publish.
-    // Failed validation removes the still-invisible placeholders in abort().
-    // Index nodes use counted nested CoordDir acquisitions, so releasing a
-    // colliding node does not release a slot already owned by this transaction.
-    if (!reserve_inserts(txn)) {
-      return false;
     }
 
     // ==================== Phase 2: Validation ====================

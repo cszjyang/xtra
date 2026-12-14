@@ -49,6 +49,16 @@ struct Storage {
   order_line::key max_order_line_key[DISTRICT_PER_WAREHOUSE];
   std::vector<ITable::row_entity> order_line_scan_results[DISTRICT_PER_WAREHOUSE];
 
+  float deliver_order_lines(std::size_t district, uint64_t delivery_time) {
+    float amount = 0;
+    for (const auto &row : order_line_scan_results[district]) {
+      auto &line = *static_cast<order_line::value *>(row.data);
+      line.OL_DELIVERY_D = delivery_time;
+      amount += line.OL_AMOUNT;
+    }
+    return amount;
+  }
+
   history::key history_key;
   history::value history_value;
 

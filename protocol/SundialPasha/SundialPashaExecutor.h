@@ -86,9 +86,9 @@ class SundialPashaExecutor
 
   ~SundialPashaExecutor() = default;
 
-  void setupHandlers(TransactionType &txn)
-
-      override {
+  void setupHandlers(TransactionType &txn) override {
+    scan_images.reset();
+    txn.scan_values = &scan_images;
     txn.readRequestHandler = [this, &txn](std::size_t table_id, std::size_t partition_id,
                                           uint32_t key_offset, const void *key, void *value,
                                           bool local_index_read, bool write_lock) -> bool {
@@ -237,6 +237,28 @@ class SundialPashaExecutor
         };
 
         table->scan(min_key, local_scan_processor);
+        if (txn.scanSet[key_offset].get_request_type() == SundialPashaRWKey::SCAN_FOR_UPDATE) {
+          // Take key pointers only after the result vector has finished growing.
+          for (auto &row : scan_results) {
+            auto source = std::make_tuple(row.meta, row.source);
+            std::pair<uint64_t, uint64_t> rwts;
+            if (!SundialPashaHelper::write_lock(source, rwts, txn.transaction_id)) {
+              return false;
+            }
+            row.data = txn.scan_values->allocate(value_size);
+            sundial_pasha_global_helper->read(source, row.data, value_size, this->n_local_cxl_access);
+
+            // Use the normal write set for redo, commit write-back and abort unlock.
+            SundialPashaRWKey update;
+            update.set_table_id(table_id);
+            update.set_partition_id(partition_id);
+            update.set_key(row.key);
+            update.set_value(row.data);
+            update.set_write_lock_bit();
+            update.set_rts(rwts.second);
+            txn.add_to_write_set(update);
+          }
+        }
       } else {
         CHECK(0);  // right now we only support local scan
       }
@@ -312,6 +334,9 @@ class SundialPashaExecutor
       return this->db.find_table(tableId, partitionId);
     };
     txn.set_logger(this->logger);
-  };
+  }
+
+ private:
+  ScanBuffer scan_images;
 };
 }  // namespace star

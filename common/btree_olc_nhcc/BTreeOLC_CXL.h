@@ -130,34 +130,41 @@ class BPlusTree {
     // selected by this node's CXL address.
 
     inline uint64_t readLockOrRestart(bool &needRestart) {
-      return global_coord_dir->readVersionOrRestart(this, needRestart, getSize());
+      return global_coord_dir->readVersionOrRestart(this, needRestart, getSize(),
+                                                    star::CoordDir::Domain::Index);
     }
 
     inline void writeLockOrRestart(bool &needRestart) {
       uint64_t version;
-      global_coord_dir->writeLockOrRestart(this, version, needRestart, getSize());
+      global_coord_dir->writeLockOrRestart(this, version, needRestart, getSize(),
+                                           star::CoordDir::Domain::Index);
     }
 
     inline void upgradeToWriteLockOrRestart(uint64_t &version, bool &needRestart) {
-      global_coord_dir->upgradeToWriteLockOrRestart(this, version, needRestart, getSize());
+      global_coord_dir->upgradeToWriteLockOrRestart(this, version, needRestart, getSize(), true, nullptr,
+                                                    star::CoordDir::Domain::Index);
     }
 
     inline uint64_t writeUnlock() {
       uint64_t version;
-      global_coord_dir->writeUnlockAndGetVersion(this, version, getSize());
+      global_coord_dir->writeUnlockAndGetVersion(this, version, getSize(),
+                                                 star::CoordDir::Domain::Index);
       return version;
     }
 
     inline void readUnlockOrRestart(uint64_t startRead, bool &needRestart, bool ebr = true) {
-      global_coord_dir->validateVersionOrRestart(this, startRead, needRestart);
+      global_coord_dir->validateVersionOrRestart(this, startRead, needRestart,
+                                                 star::CoordDir::Domain::Index);
     }
 
     inline void checkOrRestart(uint64_t startRead, bool &needRestart) {
-      global_coord_dir->validateVersionOrRestart(this, startRead, needRestart);
+      global_coord_dir->validateVersionOrRestart(this, startRead, needRestart,
+                                                 star::CoordDir::Domain::Index);
     }
 
     inline void downgradeToReadLock(uint64_t &version) {
-      global_coord_dir->writeUnlockAndGetVersion(this, version, getSize());
+      global_coord_dir->writeUnlockAndGetVersion(this, version, getSize(),
+                                                 star::CoordDir::Domain::Index);
     }
   };
 
@@ -2688,6 +2695,8 @@ class BPlusTree {
     int restartCount = 0;
     int leavesTraversed = 0;
     KeyType lowKey = startKey;
+    // A retry must not repeat callbacks already delivered to the caller.
+    bool exclusive = false;
   restart_occ:
     if (restartCount++)
       yield(restartCount);
@@ -2743,6 +2752,7 @@ class BPlusTree {
     }
 
     unsigned pos = leaf->lowerBound(lowKey, keyComp_);
+    if (exclusive && pos < leaf->getCount() && keyComp_(leaf->keys_[pos], lowKey) == 0) ++pos;
 
     bool quit = false;
     BTreeLeaf *nextLeaf = leaf->next_.get();
@@ -2769,6 +2779,8 @@ class BPlusTree {
                   static_cast<void *>(leaf), star::INVALID_VERSION);
         return;
       }
+      lowKey = leaf->keys_[p];
+      exclusive = true;
     }
 
     // Final validation of the leaf version
@@ -2797,7 +2809,10 @@ class BPlusTree {
         goto restart_occ;
       }
       if (nextLeaf->getCount() > 0) {
-        lowKey = nextLeaf->keys_[0];
+        if (keyComp_(nextLeaf->keys_[0], lowKey) > 0) {
+          lowKey = nextLeaf->keys_[0];
+          exclusive = false;
+        }
       } else {
         quit = true;
       }
@@ -2825,6 +2840,8 @@ class BPlusTree {
     int restartCount = 0;
     int leavesTraversed = 0;
     KeyType lowKey = startKey;
+    // A retry must not repeat callbacks already delivered to the caller.
+    bool exclusive = false;
   restart:
     if (restartCount++)
       yield(restartCount);
@@ -2881,6 +2898,7 @@ class BPlusTree {
     }
 
     unsigned pos = leaf->lowerBound(lowKey, keyComp_);
+    if (exclusive && pos < leaf->getCount() && keyComp_(leaf->keys_[pos], lowKey) == 0) ++pos;
 
     bool quit = false;
     BTreeLeaf *nextLeaf = leaf->next_.get();
@@ -2892,6 +2910,8 @@ class BPlusTree {
         quit = true;
         break;
       }
+      lowKey = leaf->keys_[p];
+      exclusive = true;
     }
     node->writeUnlock();
     leavesTraversed++;
@@ -2901,7 +2921,10 @@ class BPlusTree {
         goto restart;
       }
       if (nextLeaf->getCount() > 0) {
-        lowKey = nextLeaf->keys_[0];
+        if (keyComp_(nextLeaf->keys_[0], lowKey) > 0) {
+          lowKey = nextLeaf->keys_[0];
+          exclusive = false;
+        }
       } else {
         quit = true;
       }

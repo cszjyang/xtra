@@ -87,6 +87,8 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
   ~TwoPLPashaExecutor() = default;
 
   void setupHandlers(TransactionType &txn) override {
+    scan_images.reset();
+    txn.scan_values = &scan_images;
     txn.lock_request_handler =
         [this, &txn](std::size_t table_id, std::size_t partition_id, uint32_t key_offset,
                      const void *key, void *value, bool local_index_read, bool write_lock,
@@ -209,8 +211,8 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
         bool local_scan = false;
 
         if (this->partitioner->has_master_partition(partition_id) ||
-            (this->partitioner->is_partition_replicated_on(partition_id, this->host_id) &&
-             this->context.read_on_replica)) {
+            (type != TwoPLPashaRWKey::SCAN_FOR_UPDATE && this->context.read_on_replica &&
+             this->partitioner->is_partition_replicated_on(partition_id, this->host_id))) {
           local_scan = true;
         }
 
@@ -247,29 +249,17 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
             // previous queries. But we can ignore it for now because we never generate transactions
             // with duplicated or overlapped queries.
 
-            // try to acquire the lock
-            std::atomic<uint64_t> &meta = *reinterpret_cast<std::atomic<uint64_t> *>(meta_ptr);
+            ITable::row_entity cur_row(key, table->key_size(), meta_ptr, data_ptr, value_size);
             bool lock_success = false;
             if (type == TwoPLPashaRWKey::SCAN_FOR_READ) {
-              twopl_pasha_global_helper->read_lock(meta, data_ptr, table->value_size(),
-                                                   lock_success);
-            } else if (type == TwoPLPashaRWKey::SCAN_FOR_UPDATE) {
-              twopl_pasha_global_helper->write_lock(meta, data_ptr, table->value_size(),
-                                                    lock_success);
-            } else if (type == TwoPLPashaRWKey::SCAN_FOR_INSERT) {
-              twopl_pasha_global_helper->write_lock(meta, data_ptr, table->value_size(),
-                                                    lock_success);
-            } else if (type == TwoPLPashaRWKey::SCAN_FOR_DELETE) {
-              twopl_pasha_global_helper->write_lock(meta, data_ptr, table->value_size(),
-                                                    lock_success);
+              twopl_pasha_global_helper->read_lock(*meta_ptr, data_ptr, value_size, lock_success);
+            } else if (type == TwoPLPashaRWKey::SCAN_FOR_UPDATE && !locking_next_tuple) {
+              lock_success = lock_scan_update(txn, cur_row);
             } else {
-              DCHECK(0);
+              twopl_pasha_global_helper->write_lock(*meta_ptr, data_ptr, value_size, lock_success);
             }
 
-            if (lock_success == true) {
-              // acquiring lock succeeds
-              ITable::row_entity cur_row(key, table->key_size(), meta_ptr, data_ptr,
-                                         table->value_size());
+            if (lock_success) {
               if (locking_next_tuple == false) {
                 scan_results.push_back(cur_row);
                 // continue scan
@@ -354,29 +344,11 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
             // previous queries. But we can ignore it for now because we never generate transactions
             // with duplicated or overlapped queries.
 
-            // try to acquire the lock and increase the reference count if locking succeeds
-            bool lock_success = false;
-            if (type == TwoPLPashaRWKey::SCAN_FOR_READ) {
-              twopl_pasha_global_helper->remote_read_lock_and_inc_ref_cnt(
-                  reinterpret_cast<char *>(cxl_row), table->value_size(), lock_success);
-            } else if (type == TwoPLPashaRWKey::SCAN_FOR_UPDATE) {
-              twopl_pasha_global_helper->remote_write_lock_and_inc_ref_cnt(
-                  reinterpret_cast<char *>(cxl_row), table->value_size(), lock_success);
-            } else if (type == TwoPLPashaRWKey::SCAN_FOR_INSERT) {
-              twopl_pasha_global_helper->remote_write_lock_and_inc_ref_cnt(
-                  reinterpret_cast<char *>(cxl_row), table->value_size(), lock_success);
-            } else if (type == TwoPLPashaRWKey::SCAN_FOR_DELETE) {
-              twopl_pasha_global_helper->remote_write_lock_and_inc_ref_cnt(
-                  reinterpret_cast<char *>(cxl_row), table->value_size(), lock_success);
-            } else {
-              DCHECK(0);
-            }
-
-            if (lock_success == true) {
-              // acquiring lock succeeds
-              ITable::row_entity cur_row(key, table->key_size(),
-                                         reinterpret_cast<std::atomic<uint64_t> *>(cxl_row),
-                                         scc_data->data, table->value_size());
+            ITable::row_entity cur_row(key, table->key_size(),
+                                       reinterpret_cast<std::atomic<uint64_t> *>(cxl_row),
+                                       scc_data->data, value_size);
+            if (twopl_pasha_global_helper->remote_lock_scan_row(
+                    cur_row, type, locking_next_tuple, txn.scan_values)) {
               if (locking_next_tuple == false) {
                 scan_results.push_back(cur_row);
                 // continue scan
@@ -514,12 +486,13 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
         bool local_scan = false;
 
         if (this->partitioner->has_master_partition(partition_id) ||
-            (this->partitioner->is_partition_replicated_on(partition_id, this->host_id) &&
-             this->context.read_on_replica)) {
+            (type != TwoPLPashaRWKey::SCAN_FOR_UPDATE && this->context.read_on_replica &&
+             this->partitioner->is_partition_replicated_on(partition_id, this->host_id))) {
           local_scan = true;
         }
 
         if (local_scan) {
+          bool scan_success = true;
           auto local_scan_processor = [&](const void *key, std::atomic<uint64_t> *meta_ptr,
                                           void *data_ptr, bool is_last_tuple) -> bool {
             DCHECK(key != nullptr);
@@ -544,8 +517,11 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
               return false;
             }
 
-            ITable::row_entity cur_row(key, table->key_size(), meta_ptr, data_ptr,
-                                       table->value_size());
+            ITable::row_entity cur_row(key, table->key_size(), meta_ptr, data_ptr, value_size);
+            if (type == TwoPLPashaRWKey::SCAN_FOR_UPDATE && !lock_scan_update(txn, cur_row)) {
+              scan_success = false;
+              return true;
+            }
             scan_results.push_back(cur_row);
 
             // continue scan
@@ -553,6 +529,7 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
           };
 
           table->scan(min_key, local_scan_processor);
+          return scan_success;
         } else {
           CHECK(0);  // right now we only support local scan
         }
@@ -631,6 +608,17 @@ class TwoPLPashaExecutor : public Executor<Workload, TwoPLPasha<typename Workloa
       return this->db.find_table(tableId, partitionId);
     };
     txn.set_logger(this->logger);
-  };
+  }
+
+ private:
+  bool lock_scan_update(TransactionType &txn, ITable::row_entity &row) {
+    bool success = false;
+    row.data = txn.scan_values->allocate(row.row_size);
+    row.version = twopl_pasha_global_helper->take_write_lock_and_read(
+        {row.meta, row.source}, row.data, row.row_size, success, this->n_local_cxl_access);
+    return success;
+  }
+
+  ScanBuffer scan_images;
 };
 }  // namespace star

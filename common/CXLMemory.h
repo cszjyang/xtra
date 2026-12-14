@@ -226,14 +226,22 @@ class CXLMemory {
     return *offset >= sizeof(SharedPool) && *offset < pool_size_;
   }
 
+  static void *offset_to_pointer(uint64_t offset) {
+    if (!pool_) {
+      return cxlalloc_offset_to_pointer(offset);
+    }
+    CHECK_GE(offset, sizeof(SharedPool));
+    CHECK_LT(offset, pool_size_);
+    return reinterpret_cast<char *>(pool_) + offset;
+  }
+
   static void *get_root(uint64_t index) {
     if (!pool_) {
       return cxlalloc_get_root(index);
     }
     CHECK_LE(index, cxl_global_coord_dir_root_index);
     auto offset = pool_->roots[index].load(std::memory_order_acquire);
-    CHECK_LT(offset, pool_size_);
-    return offset ? reinterpret_cast<char *>(pool_) + offset : nullptr;
+    return offset ? offset_to_pointer(offset) : nullptr;
   }
 
   static void commit_shared_data_initialization(uint64_t root_index, void *shared_data) {

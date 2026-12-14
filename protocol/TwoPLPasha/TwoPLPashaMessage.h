@@ -415,7 +415,6 @@ class TwoPLPashaMessageHandler {
     DCHECK(success == true);
 
     TwoPLPashaRWKey &scanKey = txn->scanSet[key_offset];
-    uint64_t tid = 0;
 
     const void *min_key = scanKey.get_scan_min_key();
     const void *max_key = scanKey.get_scan_max_key();
@@ -431,7 +430,7 @@ class TwoPLPashaMessageHandler {
     auto remote_scan_processor = [&](const void *key, void *cxl_row, bool is_last_tuple) -> bool {
       DCHECK(key != nullptr);
       DCHECK(cxl_row != nullptr);
-      DCHECK(scan_results.size() <= limit);
+      DCHECK(limit == 0 || scan_results.size() <= limit);
 
       bool locking_next_tuple = false;
 
@@ -486,29 +485,11 @@ class TwoPLPashaMessageHandler {
       // queries. But we can ignore it for now because we never generate transactions with
       // duplicated or overlapped queries.
 
-      // try to acquire the lock and increase the reference count if locking succeeds
-      bool lock_success = false;
-      if (type == TwoPLPashaRWKey::SCAN_FOR_READ) {
-        twopl_pasha_global_helper->remote_read_lock_and_inc_ref_cnt(
-            reinterpret_cast<char *>(cxl_row), table.value_size(), lock_success);
-      } else if (type == TwoPLPashaRWKey::SCAN_FOR_UPDATE) {
-        twopl_pasha_global_helper->remote_write_lock_and_inc_ref_cnt(
-            reinterpret_cast<char *>(cxl_row), table.value_size(), lock_success);
-      } else if (type == TwoPLPashaRWKey::SCAN_FOR_INSERT) {
-        twopl_pasha_global_helper->remote_write_lock_and_inc_ref_cnt(
-            reinterpret_cast<char *>(cxl_row), table.value_size(), lock_success);
-      } else if (type == TwoPLPashaRWKey::SCAN_FOR_DELETE) {
-        twopl_pasha_global_helper->remote_write_lock_and_inc_ref_cnt(
-            reinterpret_cast<char *>(cxl_row), table.value_size(), lock_success);
-      } else {
-        DCHECK(0);
-      }
-
-      if (lock_success == true) {
-        // acquiring lock succeeds
-        ITable::row_entity cur_row(key, table.key_size(),
-                                   reinterpret_cast<std::atomic<uint64_t> *>(cxl_row),
-                                   scc_data->data, table.value_size());
+      ITable::row_entity cur_row(key, table.key_size(),
+                                 reinterpret_cast<std::atomic<uint64_t> *>(cxl_row),
+                                 scc_data->data, value_size);
+      if (twopl_pasha_global_helper->remote_lock_scan_row(
+              cur_row, type, locking_next_tuple, txn->scan_values)) {
         if (locking_next_tuple == false) {
           scan_results.push_back(cur_row);
           // continue scan

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <thread>
 
 #include "common/CXLTransport.h"
@@ -43,7 +44,7 @@ class Manager : public Worker {
 
     // wait till stop flag is set
     while (!stopFlag.load()) {
-      std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 
     set_worker_status(ExecutorStatus::STOP);
@@ -144,7 +145,9 @@ class Manager : public Worker {
     // wait for n stop messages
 
     for (auto i = 0u; i < n; i++) {
-      stop_in_queue.wait_till_non_empty();
+      while (stop_in_queue.empty()) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
 
       std::unique_ptr<Message> message(stop_in_queue.front());
       bool ok = stop_in_queue.pop();
@@ -218,7 +221,7 @@ class Manager : public Worker {
       set_worker_status(ExecutorStatus::START);
       wait_all_workers_start();
       while (!stopFlag.load()) {
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
       }
       set_worker_status(ExecutorStatus::STOP);
       wait_all_workers_finish();

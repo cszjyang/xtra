@@ -11,6 +11,7 @@
 
 #include "common/Message.h"
 #include "common/Operation.h"
+#include "common/ScanBuffer.h"
 #include "common/WALLogger.h"
 #include "core/Defs.h"
 #include "core/Partitioner.h"
@@ -105,6 +106,7 @@ class TwoPLPashaTransaction {
   }
 
   void reset() {
+    if (scan_values) scan_values->reset();
     pendingResponses = 0;
     network_size = 0;
     commit_phase_request_size = 0;
@@ -355,9 +357,10 @@ class TwoPLPashaTransaction {
           ret = true;
           goto process_net_req_and_ret;
         }
-        // scan succeeds
-        scanSet[i].set_next_row_entity(next_row_entity);
-        scanSet[i].set_next_row_locked();
+        if (next_row_entity.meta) {
+          scanSet[i].set_next_row_entity(next_row_entity);
+          scanSet[i].set_next_row_locked();
+        }
       } else {
         // do nothing
       }
@@ -498,6 +501,7 @@ class TwoPLPashaTransaction {
   std::size_t ith_replica;
   Operation operation;
   std::vector<TwoPLPashaRWKey> readSet, writeSet, scanSet, insertSet, deleteSet;
+  ScanBuffer *scan_values = nullptr;
   WALLogger *logger = nullptr;
   uint64_t txn_random_seed_start = 0;
   uint64_t transaction_id = 0;

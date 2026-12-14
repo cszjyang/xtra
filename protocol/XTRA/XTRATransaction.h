@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/Operation.h"
+#include "common/ScanBuffer.h"
 #include "common/WALLogger.h"
 #include "core/Defs.h"
 #include "core/Partitioner.h"
@@ -199,6 +200,7 @@ class XTRATransaction {
   }
 
   void reset() {
+    if (scan_values) scan_values->reset();
     pendingResponses = 0;
     network_size = 0;
     commit_phase_request_size = 0;
@@ -527,6 +529,7 @@ class XTRATransaction {
   Operation operation;
   std::vector<XTRARWKey> readSet, writeSet, insertSet, deleteSet;
   std::vector<XTRAScanKey> scanSet;
+  ScanBuffer *scan_values = nullptr;
   WALLogger *logger = nullptr;
   CXLWALLogger *cxl_logger = nullptr;
   uint64_t txn_random_seed_start = 0;

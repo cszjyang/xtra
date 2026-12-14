@@ -14,12 +14,14 @@
 #include "common/CCSet.h"
 #include "common/CXLMemory.h"
 #include "common/CXL_EBR.h"
+#include "common/ScanBuffer.h"
 #include "core/CXLTable.h"
 #include "core/Context.h"
 #include "core/Table.h"
 #include "glog/logging.h"
 #include "protocol/Pasha/MigrationManager.h"
 #include "protocol/Pasha/SCCManager.h"
+#include "protocol/TwoPLPasha/TwoPLPashaRWKey.h"
 
 namespace star {
 
@@ -90,7 +92,7 @@ struct TwoPLPashaMetadataShared {
   TwoPLPashaMetadataShared(TwoPLPashaSharedDataSCC *scc_data) {
     uint64_t scc_data_cxl_offset = 0;
 
-    bool ret = cxlalloc_pointer_to_offset(scc_data, &scc_data_cxl_offset);
+    bool ret = CXLMemory::pointer_to_offset(scc_data, &scc_data_cxl_offset);
     DCHECK(ret == true);
 
     atomic_word.store(scc_data_cxl_offset << SCC_DATA_OFFSET, std::memory_order_release);
@@ -125,7 +127,7 @@ struct TwoPLPashaMetadataShared {
   TwoPLPashaSharedDataSCC *get_scc_data() {
     uint64_t scc_data_cxl_offset =
         atomic_word.load(std::memory_order_acquire) & (SCC_DATA_MASK << SCC_DATA_OFFSET);
-    void *scc_data_ptr = cxlalloc_offset_to_pointer(scc_data_cxl_offset);
+    void *scc_data_ptr = CXLMemory::offset_to_pointer(scc_data_cxl_offset);
 
     return reinterpret_cast<TwoPLPashaSharedDataSCC *>(scc_data_ptr);
   }
@@ -913,6 +915,21 @@ class TwoPLPashaHelper {
     return tid;
   }
 
+  // Both a shared-table hit and a migration reply must return the same locked image.
+  bool remote_lock_scan_row(ITable::row_entity &row, int type, bool next_key, ScanBuffer *images) {
+    auto *shared = reinterpret_cast<char *>(row.meta);
+    bool success = false;
+    if (type == TwoPLPashaRWKey::SCAN_FOR_READ) {
+      remote_read_lock_and_inc_ref_cnt(shared, row.row_size, success);
+    } else if (type == TwoPLPashaRWKey::SCAN_FOR_UPDATE && !next_key) {
+      row.data = images->allocate(row.row_size);
+      row.version = remote_take_write_lock_and_read(shared, row.data, row.row_size, true, success);
+    } else {
+      remote_write_lock_and_inc_ref_cnt(shared, row.row_size, success);
+    }
+    return success;
+  }
+
   static void read_lock_release(std::atomic<uint64_t> &meta) {
     TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
     uint64_t old_value = 0, new_value = 0;
@@ -1014,7 +1031,7 @@ class TwoPLPashaHelper {
       scc_data->tid = new_value;
 
       scc_manager->finish_write(smeta, host_id, scc_data,
-                                sizeof(TwoPLPashaMetadataShared) + size);
+                                sizeof(TwoPLPashaSharedDataSCC) + size);
       smeta->unlock();
     }
     lmeta->unlock();
@@ -1036,7 +1053,7 @@ class TwoPLPashaHelper {
     scc_data->tid = new_value;
 
     scc_manager->finish_write(smeta, host_id, scc_data,
-                              sizeof(TwoPLPashaMetadataShared) + size);
+                              sizeof(TwoPLPashaSharedDataSCC) + size);
     smeta->unlock();
   }
 

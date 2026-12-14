@@ -32,7 +32,7 @@ class ITable {
     row_entity() = default;
     row_entity(const void *key, uint64_t key_size, MetaDataType *meta, void *data,
                uint64_t row_size, uint64_t version = 0)
-        : meta(meta), data(data), row_size(row_size), key_size(key_size), version(version) {
+        : meta(meta), data(data), source(data), row_size(row_size), key_size(key_size), version(version) {
       memcpy(this->key, key, key_size);
     }
 
@@ -40,6 +40,7 @@ class ITable {
     char key[max_key_size];
     MetaDataType *meta{nullptr};
     void *data{nullptr};
+    void *source{nullptr};  // Local write-back address when data is a private scan image.
     uint32_t row_size;
     uint16_t key_size;
     bool locked{false};   // Whether this row owns a write lock that must be released

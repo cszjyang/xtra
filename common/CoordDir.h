@@ -502,6 +502,9 @@ extern ShadowDir *shadow_dir;
 
 class CoordDir {
  public:
+  // An insert can hold a row lock while rollback needs a tree latch.
+  enum class Domain { Data, Index };
+
   /**
    * Construct a shared Coordination Directory.
    *
@@ -589,13 +592,20 @@ class CoordDir {
     return key;
   }
 
-  inline CoordSlot *get_slot(void *node_addr, uint64_t &version) {
+  inline CoordSlot *get_slot(void *node_addr, uint64_t &version,
+                             Domain domain = Domain::Data) {
     uint64_t offset;
     bool success = CXLMemory::pointer_to_offset(node_addr, &offset);
     CHECK(success) << "Coordination Directory objects must reside in CXL shared memory";
 
     uint64_t hash = hash_core(offset);
-    size_t index = hash % capacity_;
+    // Reserve one eighth of this directory for tree nodes. Tiny directories
+    // (including single-slot recovery runs) retain the full data range.
+    const size_t index_slots = capacity_ / 8;
+    const size_t data_slots = capacity_ - index_slots;
+    const size_t index = domain == Domain::Index && index_slots
+                             ? data_slots + hash % index_slots
+                             : hash % data_slots;
     CoordSlot *slot = &slots_.get()[index];
 
     // Invalidate cache before reading from CXL shared memory
@@ -642,9 +652,10 @@ class CoordDir {
    * This path does not acquire reader ownership. The caller later validates
    * the returned snapshot with validateVersionOrRestart().
    */
-  inline uint64_t readVersionOrRestart(void *node_addr, bool &needRestart, size_t size) {
+  inline uint64_t readVersionOrRestart(void *node_addr, bool &needRestart, size_t size,
+                                       Domain domain = Domain::Data) {
     uint64_t version;
-    CoordSlot *slot = get_slot(node_addr, version);
+    CoordSlot *slot = get_slot(node_addr, version, domain);
 
     if (CoordSlot::isLockedByAnother(version)) {
       COORD_DIR_DEBUG_LOG("readVersionOrRestart RESTART: node=" << node_addr
@@ -665,9 +676,10 @@ class CoordDir {
   }
 
   /** Validate that an optimistic Coordination Directory snapshot is still current. */
-  inline void validateVersionOrRestart(void *node_addr, uint64_t startRead, bool &needRestart) {
+  inline void validateVersionOrRestart(void *node_addr, uint64_t startRead, bool &needRestart,
+                                       Domain domain = Domain::Data) {
     uint64_t currentVersion;
-    get_slot(node_addr, currentVersion);
+    get_slot(node_addr, currentVersion, domain);
 
     needRestart = !isValid(startRead, currentVersion);
 
@@ -706,12 +718,13 @@ class CoordDir {
   inline void upgradeToWriteLockOrRestart(void *node_addr, uint64_t &version,
                                           bool &needRestart, size_t size,
                                           bool count_nested_acquisition = true,
-                                          bool *owns_writer = nullptr) {
+                                          bool *owns_writer = nullptr,
+                                          Domain domain = Domain::Data) {
     if (owns_writer != nullptr) {
       *owns_writer = false;
     }
     uint64_t currentVersion;
-    CoordSlot *slot = get_slot(node_addr, currentVersion);
+    CoordSlot *slot = get_slot(node_addr, currentVersion, domain);
     size_t slot_index = get_slot_index(slot);
     size_t latch_idx = slotIndexToLatchIndex(slot_index);
 
@@ -796,12 +809,13 @@ class CoordDir {
   inline void upgradeToWriteLockOrRestart(void *node_addr, uint64_t &version,
                                           bool &needRestart, size_t size,
                                           bool count_nested_acquisition = true,
-                                          bool *owns_writer = nullptr) {
+                                          bool *owns_writer = nullptr,
+                                          Domain domain = Domain::Data) {
     if (owns_writer != nullptr) {
       *owns_writer = false;
     }
     uint64_t currentVersion;
-    CoordSlot *slot = get_slot(node_addr, currentVersion);
+    CoordSlot *slot = get_slot(node_addr, currentVersion, domain);
 
     while (true) {
       DCHECK(CoordSlot::isLocked(currentVersion) ||
@@ -878,7 +892,8 @@ class CoordDir {
    * protected NHCC range is written back before either release operation.
    */
   inline void writeUnlockAndGetVersion(void *node_addr, uint64_t &version,
-                                       size_t writeback_size = 0) {
+                                       size_t writeback_size = 0,
+                                       Domain domain = Domain::Data) {
     if (writeback_size > 0) {
       cxl_writeback_range_no_fence(node_addr, writeback_size);
 #if !ENABLE_LAMPORT_FAST
@@ -889,7 +904,7 @@ class CoordDir {
 #endif
     }
 
-    CoordSlot *slot = get_slot(node_addr, version);
+    CoordSlot *slot = get_slot(node_addr, version, domain);
     DCHECK_EQ(CoordSlot::getWriterId(version), CoordDirThreadId);
 
     uint64_t nested_count = CoordSlot::getNestedLockCount(version);
@@ -912,9 +927,10 @@ class CoordDir {
   }
 
   /** Acquire writer ownership without an earlier optimistic snapshot. */
-  inline void writeLockOrRestart(void *node_addr, uint64_t &version, bool &needRestart, size_t size = 0) {
+  inline void writeLockOrRestart(void *node_addr, uint64_t &version, bool &needRestart,
+                                 size_t size = 0, Domain domain = Domain::Data) {
     version = INVALID_VERSION;
-    upgradeToWriteLockOrRestart(node_addr, version, needRestart, size);
+    upgradeToWriteLockOrRestart(node_addr, version, needRestart, size, true, nullptr, domain);
   }
 
   inline void writeUnlock(void *node_addr) {
