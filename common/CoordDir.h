@@ -24,6 +24,7 @@
 #include "common/CXLCacheOps.h"
 #include "common/CXLMemory.h"
 #include "common/LamportFastLatch.h"
+#include "common/Time.h"
 #include "common/Version.h"
 #include "cxlalloc.h"
 #include "glog/logging.h"
@@ -653,10 +654,18 @@ class CoordDir {
    * the returned snapshot with validateVersionOrRestart().
    */
   inline uint64_t readVersionOrRestart(void *node_addr, bool &needRestart, size_t size,
-                                       Domain domain = Domain::Data) {
+                                       Domain domain = Domain::Data, uint64_t wait_ns = 0) {
     uint64_t version;
     CoordSlot *slot = get_slot(node_addr, version, domain);
 
+    if (wait_ns && CoordSlot::isLockedByAnother(version)) {
+      const auto deadline = Time::now() + wait_ns;
+      do {
+        _mm_pause();
+        // Repeat the NHCC invalidation before sampling the slot again.
+        slot = get_slot(node_addr, version, domain);
+      } while (CoordSlot::isLockedByAnother(version) && Time::now() < deadline);
+    }
     if (CoordSlot::isLockedByAnother(version)) {
       COORD_DIR_DEBUG_LOG("readVersionOrRestart RESTART: node=" << node_addr
                                                         << ", version=" << CoordSlot::getVersion(version)

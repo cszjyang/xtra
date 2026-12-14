@@ -1261,6 +1261,14 @@ class ShardedF14Cache_CLOCK {
     }
   }
 
+  // Called before workers start sharing the cache.
+  void reserve_address_entries(size_t total) {
+    const auto per_shard = (total + shard_count_ - 1) / shard_count_;
+    for (auto &shard : shards_) {
+      shard.map.reserve(per_shard);
+    }
+  }
+
   // // Get: Returns Value with Value1 and pointer to cached bytes (nullptr if not cached).
   // // Returns false if key doesn't exist in map.
   // // If dest != nullptr, copies cached bytes to dest (returns false if not cached).

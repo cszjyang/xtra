@@ -18,6 +18,7 @@
 #include "common/CXL_EBR.h"
 #include "common/KVS.h"
 #include "common/CoordDir.h"
+#include "common/Time.h"
 #include "core/CXLTable.h"
 #include "core/Context.h"
 #include "core/Table.h"
@@ -129,6 +130,7 @@ uint64_t XTRAMetadataLocalInit(bool is_tuple_valid);
 class XTRAHelper {
  public:
   using MetaDataType = std::atomic<uint64_t>;
+  static constexpr uint64_t kReadWaitNs = 64000;
 
   // cxl_tbl_vecs is the process-local view mapping [tableID][partitionID]
   // to CXL index/table objects. It is built from the shared cxl_table_ptrs
@@ -153,6 +155,9 @@ class XTRAHelper {
         size_t capacity = cache_capacities[i];
         cxl_address_cache[i] = std::make_unique<ShardedF14Cache_CLOCK<uint64_t, CacheEntry>>(
             64, capacity, value_size);
+#ifdef ENABLE_ADDRESS_CACHE
+        cxl_address_cache[i]->reserve_address_entries(capacity * context.host_num);
+#endif
         LOG(INFO) << "Set cache capacity for table " << i << " to " << capacity
                   << " entries (value_size=" << value_size << ")";
       }
@@ -255,7 +260,18 @@ class XTRAHelper {
       return 0;
     }
 
-    // OCC read: fail if write locked (data may be inconsistent)
+    // Only execution-phase reads may wait. The writer can delete the row.
+    if (context.xtra_read_wait && is_write_locked(meta_word_before)) {
+      const auto deadline = Time::now() + kReadWaitNs;
+      do {
+        _mm_pause();
+        meta_word_before = lmeta->meta_word.load(std::memory_order_acquire);
+      } while (is_write_locked(meta_word_before) && Time::now() < deadline);
+      if (!XTRAMetadataLocal::is_valid(meta_word_before)) {
+        success = false;
+        return 0;
+      }
+    }
     if (is_write_locked(meta_word_before)) {
       success = false;
       return 0;
@@ -340,7 +356,9 @@ class XTRAHelper {
     std::size_t total_size = sizeof(XTRAMetadataShared) + size;
 
     // OCC read: get version without acquiring write lock
-    uint64_t meta_word = global_coord_dir->readVersionOrRestart(smeta, needRestart, total_size);
+    uint64_t meta_word = global_coord_dir->readVersionOrRestart(
+        smeta, needRestart, total_size, CoordDir::Domain::Data,
+        context.xtra_read_wait ? kReadWaitNs : 0);
     if (needRestart)
       return 0;
 
@@ -437,8 +455,9 @@ class XTRAHelper {
     success = false;
 
     // OCC read: get version without acquiring write lock
-    uint64_t meta_word = global_coord_dir->readVersionOrRestart(smeta, needRestart,
-                                                              sizeof(XTRAMetadataShared) + size);
+    uint64_t meta_word = global_coord_dir->readVersionOrRestart(
+        smeta, needRestart, sizeof(XTRAMetadataShared) + size, CoordDir::Domain::Data,
+        context.xtra_read_wait ? kReadWaitNs : 0);
     if (needRestart)
       return 0;
 

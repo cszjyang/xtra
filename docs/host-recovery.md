@@ -27,6 +27,11 @@ Leave `--log_path` empty to use the per-worker CXL write-ahead log (WAL).
 File-based group commit is incompatible with recovery. Use the same host
 list, worker count, workload configuration and shared pool on every host.
 
+By default, `--xtra_read_wait=true` lets an optimistic XTRA read wait up to
+64 µs for a conflicting writer during execution. A read that still encounters
+the lock restarts the transaction. Set `--xtra_read_wait=false` to restart
+immediately. Commit validation does not wait.
+
 ## External fencing
 
 **Confirm that the failed process or VM has stopped before running

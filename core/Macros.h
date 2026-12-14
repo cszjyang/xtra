@@ -23,6 +23,7 @@ DEFINE_int32(batch_flush, 50, "batch flush");
 DEFINE_int32(sleep_time, 100, "retry sleep time");
 DEFINE_string(protocol, "Scar", "transaction protocol");
 DEFINE_bool(host_recovery, false, "Recover externally fenced XTRA hosts using CXL WAL");
+DEFINE_bool(xtra_read_wait, true, "Wait up to 64 microseconds for a contended XTRA read");
 DEFINE_string(replica_group, "1,3", "calvin replica group");
 DEFINE_string(lock_manager, "1,1", "calvin lock manager");
 DEFINE_bool(read_on_replica, false, "read from replicas");
@@ -169,6 +170,7 @@ inline void validate_pasha_configuration(const std::string &protocol,
   context.batch_flush = FLAGS_batch_flush;                                      \
   context.sleep_time = FLAGS_sleep_time;                                        \
   context.host_recovery = FLAGS_host_recovery;                                  \
+  context.xtra_read_wait = FLAGS_xtra_read_wait;                                \
   context.protocol = FLAGS_protocol;                                            \
   context.replica_group = FLAGS_replica_group;                                  \
   context.lock_manager = FLAGS_lock_manager;                                    \
