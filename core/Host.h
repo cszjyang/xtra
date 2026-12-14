@@ -6,9 +6,14 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <chrono>
 #include <memory>
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+#include <csignal>
+#include <fstream>
+#endif
 #include <thread>
 #include <vector>
 
@@ -22,12 +27,206 @@
 #include "common/Socket.h"
 #include "core/ControlMessage.h"
 #include "core/Dispatcher.h"
+#include "core/HostRecovery.h"
 #include "core/Macros.h"
 #include "core/Worker.h"
 #include "core/factory/WorkerFactory.h"
 #include "protocol/Pasha/MigrationManager.h"
 
 namespace star {
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+// Test binaries record transaction buffers independently of the WAL and
+// export the shared rows at two quiescent points for an external replay.
+struct RecoveryTest {
+  std::string directory, scenario;
+  std::ofstream trace;
+  std::atomic<uint64_t> *commits = nullptr;
+  uint64_t keys = 0, host = 0;
+  HostRecovery::Clock::time_point inject_at;
+  std::atomic<bool> pause{false}, paused{false}, workers_stopped{false};
+  bool selected = false;
+  size_t remaining = 0;
+
+  template <class Context>
+  void init(const Context &context, std::atomic<uint64_t> &total) {
+    commits = &total;
+    CHECK_EQ(context.worker_num, 1) << "Fault tests use one trace writer per host";
+    CHECK(std::getenv("XTRA_AUDIT_DIR") && std::getenv("XTRA_FAULT"));
+    directory = std::getenv("XTRA_AUDIT_DIR");
+    scenario = std::getenv("XTRA_FAULT");
+    host = context.host_id;
+    if constexpr (std::is_same_v<Context, ycsb::Context>) {
+      keys = context.keysPerPartition;
+    } else {
+      keys = context.accountsPerPartition;
+    }
+    trace.open(directory + "/trace-" + std::to_string(host) + ".bin", std::ios::binary);
+    CHECK(trace);
+  }
+
+  void start() {
+    inject_at = HostRecovery::Clock::now() + std::chrono::milliseconds(1500);
+    LOG(INFO) << "XTRA_TEST_START host=" << host << " at_ns=" << recovery_time_ns();
+  }
+
+  static void write_row(std::ostream &stream, uint64_t table, uint64_t key, uint64_t slot,
+                        uint64_t version, const void *value, uint64_t size) {
+    uint64_t header[] = {table, key, slot, version, size};
+    stream.write(reinterpret_cast<const char *>(header), sizeof(header));
+    stream.write(static_cast<const char *>(value), size);
+  }
+
+  void snapshot(const RecoveryTables &tables, const std::string &name) {
+    CHECK(global_coord_dir->verifyAllSlotsReleased());
+    std::ofstream file(directory + "/" + name + ".bin", std::ios::binary);
+    const uint64_t capacity = global_coord_dir->capacity();
+    file.write(reinterpret_cast<const char *>(&capacity), sizeof(capacity));
+    for (size_t i = 0; i < capacity; ++i) {
+      auto word = global_coord_dir->slot_at(i)->word.load();
+      file.write(reinterpret_cast<const char *>(&word), sizeof(word));
+    }
+    for (size_t table = 0; table < tables.schemas.size(); ++table) {
+      auto size = tables.schemas[table].value_size;
+      for (uint64_t key = 0; key < keys * tables.partitions; ++key) {
+        uint64_t plain_key, word;
+        auto *row = tables.lookup(table, key / keys, &key, plain_key);
+        cxl_invalidate_range_before_read(row, sizeof(*row) + size);
+        CHECK_EQ(key, plain_key);
+        CHECK(row->is_valid_for(key));
+        auto slot = global_coord_dir->get_slot(row, word);
+        write_row(file, table, key, global_coord_dir->get_slot_index(slot),
+                  CoordSlot::getVersion(word), row->data, size);
+      }
+    }
+    file.close();
+    CHECK(file);
+    LOG(INFO) << "XTRA_SNAPSHOT name=" << name << " host=" << host << " locks=0";
+  }
+
+  void finish(HostRecovery &recovery) {
+    LOG(INFO) << "XTRA_TEST_STOP host=" << host << " commits=" << commits->load();
+    trace.close();
+    CHECK(trace);
+    auto &control = *recovery.control;
+    control.done[host].store(true);
+    for (size_t i = 0; i < control.hosts; ++i) {
+      if (!control.done[i].load() && control.state[i].load() != HostRecoveryControl::Recovered) {
+        return;
+      }
+    }
+    if (!control.snapshot_taken.exchange(true)) {
+      snapshot(recovery.tables, "final");
+    }
+  }
+
+  [[noreturn]] void crash(const char *point) {
+    dprintf(STDERR_FILENO, "XTRA_FAULT host=%lu point=%s at_ns=%lu commits=%lu\n", host,
+            point, recovery_time_ns(), commits->load());
+    kill(getpid(), SIGKILL);
+    std::abort();
+  }
+
+  void record(XTRATransaction &txn, uint64_t kind) {
+    uint64_t count = 0;
+    for (auto &item : txn.readSet) {
+      count += item.get_write_lock_bit() != 0;
+    }
+    uint64_t header[] = {recovery_time_ns(), kind, count};
+    trace.write(reinterpret_cast<const char *>(header), sizeof(header));
+    for (auto &item : txn.readSet) {
+      if (item.get_write_lock_bit()) {
+        auto id = item.get_table_id();
+        auto *table = xtra_global_helper->get_cxl_table(id, item.get_partition_id());
+        uint64_t word;
+        auto slot = global_coord_dir->get_slot(item.get_cached_cxl_row(), word);
+        write_row(trace, id, table->get_plain_key(item.get_key()),
+                  global_coord_dir->get_slot_index(slot),
+                  CoordSlot::getVersion(item.get_meta_word()) + 1, item.get_value(),
+                  table->value_size());
+      }
+    }
+    trace.flush();
+    CHECK(trace);
+  }
+};
+
+inline RecoveryTest recovery_test;
+
+inline void recovery_test_before_transaction() {
+  if (recovery_test.pause.load()) {
+    recovery_test.paused.store(true);
+    while (recovery_test.pause.load()) {
+      std::this_thread::yield();
+    }
+  }
+  // Bound the volume of full-value traces in fault tests.
+  std::this_thread::sleep_for(std::chrono::microseconds(100));
+}
+
+inline void recovery_test_event(RecoveryEvent event, XTRATransaction &txn) {
+  auto &test = recovery_test;
+  if (!test.trace.is_open()) {
+    return;
+  }
+  if (event == RecoveryEvent::Committed) {
+    test.record(txn, 0);
+    return;
+  }
+  if (event == RecoveryEvent::Locked) {
+    test.selected = false;
+    if (test.host != 0 || HostRecovery::Clock::now() < test.inject_at) {
+      return;
+    }
+    size_t owners = 0, writes = 0;
+    for (auto &item : txn.readSet) {
+      owners += item.get_coord_slot_owner_bit() != 0;
+      writes += item.get_write_lock_bit() != 0;
+    }
+    test.selected = test.scenario == "collision_stress" ? writes > owners : owners >= 2;
+    if (test.scenario == "mid_unlock") {
+      test.selected = owners >= 3 && owners == writes;
+      test.remaining = owners;
+    }
+  }
+  if (!test.selected) {
+    return;
+  }
+  if (event == RecoveryEvent::Locked && test.scenario == "txn_locked") {
+    test.record(txn, 2);
+    test.crash("txn_locked");
+  }
+  if (event == RecoveryEvent::Published && test.scenario != "mid_unlock") {
+    test.record(txn, 1);
+    test.crash("wal_published");
+  }
+  // Leave one slot held. Survivors can update any of the earlier rows.
+  if (event == RecoveryEvent::Unlocked && test.scenario == "mid_unlock" &&
+      --test.remaining == 1) {
+    test.record(txn, 1);
+    test.crash("mid_unlock");
+  }
+}
+
+inline void recovery_test_after_unlock(HostRecoveryControl &control, size_t slot, size_t rows) {
+  auto &test = recovery_test;
+  if (test.scenario == "cascade_recoverer" && !control.recovery_unlocked.exchange(true)) {
+    // Stop this recoverer's own worker between transactions so the second
+    // failure isolates partial replay of the original failed worker.
+    test.pause.store(true);
+    while (!test.paused.load()) {
+      if (test.workers_stopped.load()) {
+        test.pause.store(false);
+        return;
+      }
+      std::this_thread::yield();
+    }
+    LOG(INFO) << "XTRA_PARTIAL_REDO slot=" << slot << " rows=" << rows
+              << " generation=" << (control.recovery_lock.load() >> 8);
+    test.crash("recovery_unlocked");
+  }
+}
+#endif
+
 inline bool warmed_up = false;
 class Host {
  public:
@@ -37,6 +236,27 @@ class Host {
     // init flags
     workerStopFlag.store(false);
     ioStopFlag.store(false);
+
+    if (context.host_recovery) {
+      CHECK_LT(id, host_num);
+      CHECK_LE(host_num, HostRecoveryControl::kMaxHosts);
+      CHECK_GT(context.worker_num, 0);
+      CHECK_LE(context.worker_num, CXL_EBR::max_thread_num);
+      CHECK_GE(context.hw_cc_budget, sizeof(CoordSlot));
+      if constexpr (std::is_same_v<Context, ycsb::Context>) {
+        if (context.workloadType != ycsb::YCSBWorkloadType::RMW) {
+          LOG(ERROR) << "Host recovery requires a static index. Use --query=rmw.";
+          std::exit(EXIT_FAILURE);
+        }
+        recovery.tables.add<ycsb::ycsb>();
+      } else if constexpr (std::is_same_v<Context, smallbank::Context>) {
+        recovery.tables.add<smallbank::savings>();
+        recovery.tables.add<smallbank::checking>();
+      } else {
+        LOG(ERROR) << "Host recovery supports YCSB RMW and SmallBank";
+        std::exit(EXIT_FAILURE);
+      }
+    }
 
     // init cxlalloc
     cxl_memory.init(context);
@@ -58,6 +278,14 @@ class Host {
     // init workers
     LOG(INFO) << "Host initializes " << context.worker_num << " workers.";
     workers = WorkerFactory::create_workers(id, db, context, workerStopFlag);
+
+    if (context.host_recovery) {
+      initHostRecovery();
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+      recovery_test.init(context, db.global_total_commit);
+#endif
+      return;
+    }
 
     // init sockets vector
     inSockets.resize(context.io_thread_num);
@@ -134,17 +362,89 @@ class Host {
     }
     // exit(0);
   }
+  void initHostRecovery() {
+    recovery.host = id;
+    recovery.tables.attach(context.partition_num);
+    const auto root = CXLMemory::cxl_host_recovery_root_index;
+    if (id == 0) {
+      auto *mem = cxl_memory.cxlalloc_malloc_wrapper(sizeof(HostRecoveryControl),
+                                                     CXLMemory::MISC_ALLOCATION);
+      recovery.control = new (mem) HostRecoveryControl(host_num, context.worker_num);
+      cxl_writeback_range(mem, sizeof(HostRecoveryControl));
+      CXLMemory::commit_shared_data_initialization(root, mem);
+    } else {
+      void *mem;
+      CXLMemory::wait_and_retrieve_cxl_shared_data(root, &mem);
+      recovery.control = static_cast<HostRecoveryControl *>(mem);
+      CHECK_EQ(recovery.control->hosts, host_num);
+      CHECK_EQ(recovery.control->workers, context.worker_num);
+    }
+  }
+
+  void startRecovery() {
+    auto &control = *recovery.control;
+    auto wait_for_all = [&](HostRecoveryControl::State target) {
+      for (size_t i = 0; i < host_num; ++i) {
+        while (control.state[i].load() < target) {
+          std::this_thread::yield();
+        }
+      }
+    };
+    control.state[id].store(HostRecoveryControl::Ready);
+    wait_for_all(HostRecoveryControl::Ready);
+    if (id == 0) {
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+      recovery_test.snapshot(recovery.tables, "initial");
+#else
+      CHECK(global_coord_dir->verifyAllSlotsReleased());
+#endif
+    }
+    control.state[id].store(HostRecoveryControl::Alive);
+    wait_for_all(HostRecoveryControl::Alive);
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+    recovery_test.start();
+#endif
+  }
+
+  static void drain_recovery(HostRecovery &recovery) {
+    auto &control = *recovery.control;
+    auto fenced = [](const auto &state) { return state.load() == HostRecoveryControl::Fenced; };
+    for (;;) {
+      recovery.poll();
+      if (std::none_of(control.state, control.state + control.hosts, fenced)) {
+        return;
+      }
+      // A peer owns recovery. Retry in case that peer is fenced during replay.
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+  }
+
   void start() {
+    std::thread recovery_thread;
+    if (context.host_recovery) {
+      startRecovery();
+      recovery_thread = std::thread([this] {
+        do {
+          recovery.poll();
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (!ioStopFlag.load());
+        drain_recovery(recovery);
+      });
+    }
+
+    // XTRA transactions access shared rows directly. Recovery mode also
+    // exchanges control messages through shared memory.
+    const size_t dispatchers = context.host_recovery ? 0 : context.io_thread_num;
     // init dispatcher vector
-    iDispatchers.resize(context.io_thread_num);
-    oDispatchers.resize(context.io_thread_num);
+    iDispatchers.resize(dispatchers);
+    oDispatchers.resize(dispatchers);
 
     // measure_round_trip();
 
     // start dispatcher threads
     std::vector<std::thread> iDispatcherThreads, oDispatcherThreads;
 
-    for (auto i = 0u; i < context.io_thread_num; i++) {
+    for (auto i = 0u; i < dispatchers; i++) {
       iDispatchers[i] = std::make_unique<IncomingDispatcher>(
           id, i, context.io_thread_num, inSockets[i], cxl_ringbuffers, workers, in_queue,
           out_to_in_queue, ioStopFlag, context);
@@ -410,6 +710,19 @@ class Host {
       worker->onExit();
     }
 
+    if (context.host_recovery) {
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+      recovery_test.workers_stopped.store(true);
+#endif
+      ioStopFlag.store(true);
+      recovery_thread.join();
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+      recovery_test.finish(recovery);
+#endif
+      LOG(INFO) << "Host exits.";
+      return;
+    }
+
     // Collect latency stats from all workers on this host
     // Note: workers.size()-1 because the last worker is the manager
     uint64_t host_latency_50 = 0, host_latency_99 = 0;
@@ -618,6 +931,7 @@ class Host {
           cxl_global_logger = reinterpret_cast<CXLWALLogger *>(tmp);
         }
 
+        recovery.logs = cxl_global_logger;
         for (auto i = 0; i < context.worker_num; i++) {
           auto *cxl_logger = &cxl_global_logger[context.host_id * context.worker_num + i];
           new (cxl_logger) CXLWALLogger();
@@ -635,7 +949,7 @@ class Host {
 
   void connectToPeers() {
     // single node test mode
-    if (peers.size() == 1) {
+    if (context.host_recovery || peers.size() == 1) {
       return;
     }
 
@@ -907,7 +1221,8 @@ class Host {
   }
 
   void pin_thread_to_core(std::thread &t) {
-    static std::atomic<uint64_t> core_id{0};
+    // Local processes share the machine's CPU numbering.
+    static std::atomic<uint64_t> core_id{CXLMemory::uses_shared_pool() ? context.cpu_core_id : 0};
     LOG(INFO) << "pinned thread to core " << core_id;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -937,6 +1252,7 @@ class Host {
   // Useful for transfering messages between partitions for HStore.
   LockfreeQueue<Message *> out_to_in_queue;
 
+  HostRecovery recovery;
   MPSCRingBuffer *cxl_ringbuffers;
 };
 }  // namespace star

@@ -131,6 +131,20 @@ if(ENABLE_LAMPORT_FAST)
     endforeach()
 endif()
 
+if(NOT ENABLE_LAMPORT_FAST)
+    set(XTRA_RECOVERY_LIBS misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a
+                           ${jemalloc_lib} Folly::folly)
+    add_executable(cxl_fence tools/cxl_fence.cpp)
+    target_link_libraries(cxl_fence ${XTRA_RECOVERY_LIBS})
+
+    foreach(workload ycsb smallbank)
+        set(target bench_${workload}_recovery_test)
+        add_executable(${target} EXCLUDE_FROM_ALL bench_${workload}.cpp)
+        target_compile_definitions(${target} PRIVATE XTRA_RECOVERY_FAULT_INJECT=1)
+        target_link_libraries(${target} ${XTRA_RECOVERY_LIBS})
+    endforeach()
+endif()
+
 # Clang-format target
 find_program(CLANG_FORMAT_EXE
   NAMES clang-format-15 clang-format-14 clang-format

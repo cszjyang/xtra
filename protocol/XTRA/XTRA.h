@@ -20,6 +20,11 @@
 
 namespace star {
 
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+enum class RecoveryEvent { Locked, Published, Unlocked, Committed };
+void recovery_test_event(RecoveryEvent event, XTRATransaction &txn);
+#endif
+
 template <class Database>
 class XTRA {
  public:
@@ -96,6 +101,9 @@ class XTRA {
     // The execution phase has already performed OCC read validation, so we can
     // safely return without entering lock/validate/write-back pipeline.
     if (txn.is_single_key_read_only()) {
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+      recovery_test_event(RecoveryEvent::Committed, txn);
+#endif
       return true;
     }
 
@@ -104,6 +112,9 @@ class XTRA {
       return false;
     }
 
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+    recovery_test_event(RecoveryEvent::Locked, txn);
+#endif
     // Generate commit_tid before writing logs for integrity checking
     uint64_t commit_tid;
     {
@@ -123,6 +134,9 @@ class XTRA {
       }
     }
 
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+    recovery_test_event(RecoveryEvent::Published, txn);
+#endif
     publish_inserts(txn);
 
     {
@@ -138,6 +152,9 @@ class XTRA {
       release_lock(txn, true);
     }
 
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+    recovery_test_event(RecoveryEvent::Committed, txn);
+#endif
     return true;
   }
 
@@ -460,6 +477,11 @@ class XTRA {
                                                       tableId, partitionId, readKey.get_key(),
                                                       readKey.get_value(),
                                                       readKey.get_coord_slot_owner_bit());
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+        if (inc_version && readKey.get_coord_slot_owner_bit()) {
+          recovery_test_event(RecoveryEvent::Unlocked, txn);
+        }
+#endif
       } else {
         DCHECK(partitioner.has_master_partition(partitionId));
         auto cached_row = readKey.get_cached_local_row();

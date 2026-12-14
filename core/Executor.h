@@ -22,6 +22,10 @@
 
 namespace star {
 
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+void recovery_test_before_transaction();
+#endif
+
 template <class Workload, class Protocol>
 class Executor : public Worker {
  public:
@@ -136,6 +140,9 @@ class Executor : public Worker {
         }
 
         if (wal) {
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+          recovery_test_before_transaction();
+#endif
           wal->prepare_transaction();
         }
         global_ebr_meta->enter_critical_section();
