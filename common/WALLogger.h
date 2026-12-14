@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "Time.h"
 #include "common/CXLCacheOps.h"
@@ -534,59 +535,161 @@ class PashaGroupCommitLogger : public WALLogger {
   std::atomic<bool> &stopFlag;
 };
 
-/**
- * CXLWALLogger - CXL WAL logging with both staged and staging-free write paths.
- *
- * There is a single user-visible logging option (CXL_WAL).
- * Different protocols can choose different write paths on top of the same logger:
- * 1. Staged path: uses the standard write() interface with serialized data.
- * 2. Staging-free path: uses direct write methods to bypass DRAM staging.
- *
- * In the staging-free path, worker threads construct redo log records directly in-place
- * within their assigned log buffers in the shared NHCC region, bypassing local DRAM staging.
- */
+// Each XTRA worker overwrites one CXL slot with a framed redo log.
+// Other protocols use the standard staged WALLogger interface.
 class CXLWALLogger : public WALLogger {
  private:
   static constexpr uint64_t max_buffer_size = 1024 * 1024 * 4;
 
-  char buffer[max_buffer_size];
-  uint64_t offset;  // Used for staging-free mode
+  struct Header {
+    uint64_t magic;
+    uint64_t tid;
+    uint32_t entry_count;
+    uint32_t payload_bytes;
+  };
+
+  struct Trailer {
+    Header header;
+    uint64_t checksum;
+  };
+
+  static constexpr uint64_t kMagic = 0x584c57414c303031ULL;
+
+  // CRC32C covers the header and every byte of the redo payload.
+  static uint64_t checksum(const char *p, size_t size) {
+    uint64_t crc = 0;
+    while (size >= sizeof(uint64_t)) {
+      uint64_t word;
+      memcpy(&word, p, sizeof(word));
+      crc = _mm_crc32_u64(crc, word);
+      p += sizeof(word);
+      size -= sizeof(word);
+    }
+    while (size-- > 0) {
+      crc = _mm_crc32_u8(crc, *p++);
+    }
+    return crc;
+  }
+
+  alignas(64) char buffer[max_buffer_size];
+  uint64_t offset = 0;
+  uint32_t entries = 0;
 
  public:
-  CXLWALLogger() : WALLogger("nothing", 0), offset(0) { memset(buffer, 0, max_buffer_size); }
+  CXLWALLogger() : WALLogger("nothing", 0) {
+    memset(buffer, 0, max_buffer_size);
+  }
 
-  ~CXLWALLogger() override {}
+  struct RecordHeader {
+    uint64_t version;
+    uint32_t type;
+    uint32_t table;
+    uint32_t partition;
+    uint32_t key_size;
+    uint32_t value_size;
+    uint32_t reserved;
+  };
 
-  /**
-   * Reset offset to 0 at the beginning of each transaction.
-   * Each transaction starts writing from the beginning of the buffer.
-   */
-  inline void reset_offset() { offset = 0; }
+  // Views are valid only while the failed worker's buffer is frozen.
+  struct RedoRecord {
+    RecordHeader header;
+    const char *key;
+    const char *value;
+  };
 
-  /**
-   * Write transaction boundary record for integrity checking.
-   * Format: [tid:8B][entry_count:8B]
-   *
-   * This record must be written FIRST and flushed before any log entries.
-   * The same format is also written LAST as the end marker.
-   *
-   * During recovery, we verify:
-   * 1. The first record is present
-   * 2. Correct number of entries follow
-   * 3. The last record matches the first record exactly
-   */
-  inline void write_begin_record(uint64_t tid, uint64_t entry_count) {
-    char *write_ptr = buffer + offset;
+  // In HCC mode the first lock CAS orders this writeback. Until that CAS
+  // there is no new ownership that could be mistaken for the previous commit.
+  void prepare_transaction() {
+    if (!entries) {
+      return;  // No previous frame to invalidate.
+    }
+    entries = 0;
+    memset(buffer, 0, sizeof(Header));
+    cxl_writeback_range_no_fence(buffer, sizeof(Header));
+#if ENABLE_LAMPORT_FAST
+    _mm_sfence();
+#endif
+  }
 
-    memcpy(write_ptr, &tid, sizeof(tid));
-    write_ptr += sizeof(tid);
+  void begin_frame(uint64_t tid) {
+    Header header{kMagic, tid, 0, 0};
+    memcpy(buffer, &header, sizeof(header));
+    offset = sizeof(header);
+    entries = 0;
+  }
 
-    memcpy(write_ptr, &entry_count, sizeof(entry_count));
-    write_ptr += sizeof(entry_count);
+  void append_redo(uint32_t type, uint32_t table, uint32_t partition, uint64_t version,
+                   const void *key, uint32_t key_size, const void *value, uint32_t value_size) {
+    RecordHeader record{version, type, table, partition, key_size, value_size, 0};
+    CHECK_LE(offset + sizeof(record) + key_size + value_size + sizeof(Trailer), max_buffer_size);
+    memcpy(buffer + offset, &record, sizeof(record));
+    offset += sizeof(record);
+    memcpy(buffer + offset, key, key_size);
+    offset += key_size;
+    if (value_size) {
+      memcpy(buffer + offset, value, value_size);
+      offset += value_size;
+    }
+    ++entries;
+  }
 
-    uint64_t record_size = sizeof(tid) + sizeof(entry_count);
-    cxl_writeback_range_no_fence(buffer + offset, record_size);
-    offset += record_size;
+  void publish_frame() {
+    if (!entries) {
+      return;
+    }
+    Header header;
+    memcpy(&header, buffer, sizeof(header));
+    header.entry_count = entries;
+    header.payload_bytes = offset - sizeof(header);
+    memcpy(buffer, &header, sizeof(header));
+    Trailer end{header, checksum(buffer, offset)};
+    // A matching trailer must never reach the pool before the entire body.
+    cxl_writeback_range(buffer, offset);
+    memcpy(buffer + offset, &end, sizeof(end));
+    cxl_writeback_range(buffer + offset, sizeof(end));
+  }
+
+  bool read_frame(std::vector<RedoRecord> &records) {
+    records = {};
+    Header header;
+    cxl_invalidate_range_before_read(buffer, sizeof(header));
+    memcpy(&header, buffer, sizeof(header));
+    if (header.magic != kMagic || !header.tid || !header.entry_count ||
+        header.payload_bytes > max_buffer_size - sizeof(Header) - sizeof(Trailer) ||
+        header.entry_count > header.payload_bytes / sizeof(RecordHeader)) {
+      return false;
+    }
+
+    const size_t body_size = sizeof(header) + header.payload_bytes;
+    cxl_invalidate_range_before_read(buffer + sizeof(header), header.payload_bytes + sizeof(Trailer));
+    Trailer end;
+    memcpy(&end, buffer + body_size, sizeof(end));
+    if (memcmp(&header, &end.header, sizeof(header)) || end.checksum != checksum(buffer, body_size)) {
+      return false;
+    }
+
+    std::vector<RedoRecord> parsed;
+    size_t pos = sizeof(header);
+    for (size_t i = 0; i < header.entry_count; ++i) {
+      RecordHeader record;
+      if (body_size - pos < sizeof(record)) {
+        return false;
+      }
+      memcpy(&record, buffer + pos, sizeof(record));
+      pos += sizeof(record);
+      if (record.type > 2 || !record.version || !record.key_size || record.reserved ||
+          (record.type == 2) != (record.value_size == 0) ||
+          size_t(record.key_size) + record.value_size > body_size - pos) {
+        return false;
+      }
+      parsed.push_back({record, buffer + pos, buffer + pos + record.key_size});
+      pos += record.key_size + record.value_size;
+    }
+    if (pos != body_size) {
+      return false;
+    }
+    records.swap(parsed);
+    return true;
   }
 
   // Standard write interface used by the staged logging path.
@@ -623,95 +726,6 @@ class CXLWALLogger : public WALLogger {
   }
 
   void close() override {}
-
-  /**
-   * Write a log record directly to CXL memory without DRAM staging.
-   * Used by protocols that choose the staging-free CXL_WAL write path.
-   *
-   * Compact binary format (key/value sizes obtained from table schema during recovery):
-   * [log_type:4B] [tableId:4B] [partitionId:4B] [epoch_version:8B] [key] [value]
-   *
-   * @param log_type: 0=update, 1=insert, 2=delete
-   * @param tableId: table identifier
-   * @param partitionId: partition identifier
-   * @param epoch_version: epoch-based version number
-   * @param key: pointer to key data
-   * @param key_size: size of key in bytes
-   * @param value: pointer to value data (can be nullptr for deletes)
-   * @param value_size: size of value in bytes (0 for deletes)
-   */
-
-  /*
-┌────────────────────────────────────────────────┐
-│ BEGIN RECORD (16 bytes)                        │
-│ ┌────────────────────────────────────────────┐ │
-│ │ Transaction ID (tid)      (8 bytes)        │ │
-│ │ Entry Count              (8 bytes)        │ │
-│ └────────────────────────────────────────────┘ │
-├────────────────────────────────────────────────┤
-│ LOG ENTRIES (variable length)                  │
-│ ┌────────────────────────────────────────────┐ │
-│ │ Entry 1: [type][tableId][partition]...    │ │
-│ │ Entry 2: [type][tableId][partition]...    │ │
-│ │ ...                                        │ │
-│ │ Entry N: [type][tableId][partition]...    │ │
-│ └────────────────────────────────────────────┘ │
-├────────────────────────────────────────────────┤
-│ END RECORD (16 bytes)                          │
-│ ┌────────────────────────────────────────────┐ │
-│ │ Transaction ID (tid)      (8 bytes)        │ │
-│ │ Entry Count              (8 bytes)        │ │
-│ └────────────────────────────────────────────┘ │
-└────────────────────────────────────────────────┘
-  */
-  inline void write_log_record_direct(int log_type, uint32_t tableId, uint32_t partitionId,
-                                      uint64_t epoch_version, const void *key, uint32_t key_size,
-                                      const void *value, uint32_t value_size) {
-    char *write_ptr = buffer + offset;
-    uint64_t record_size = 0;
-
-    // Write fixed-size header (20 bytes)
-    memcpy(write_ptr, &log_type, sizeof(log_type));
-    write_ptr += sizeof(log_type);
-    record_size += sizeof(log_type);
-
-    memcpy(write_ptr, &tableId, sizeof(tableId));
-    write_ptr += sizeof(tableId);
-    record_size += sizeof(tableId);
-
-    memcpy(write_ptr, &partitionId, sizeof(partitionId));
-    write_ptr += sizeof(partitionId);
-    record_size += sizeof(partitionId);
-
-    memcpy(write_ptr, &epoch_version, sizeof(epoch_version));
-    write_ptr += sizeof(epoch_version);
-    record_size += sizeof(epoch_version);
-
-    // Write variable-size key and value
-    memcpy(write_ptr, key, key_size);
-    write_ptr += key_size;
-    record_size += key_size;
-
-    if (value != nullptr && value_size > 0) {
-      memcpy(write_ptr, value, value_size);
-      record_size += value_size;
-    }
-
-    // Defer completion so writebacks from all records can overlap.
-    cxl_writeback_range_no_fence(buffer + offset, record_size);
-    offset += record_size;
-  }
-
-  /**
-   * Write ordering guarantee:
-   * 1. All log entries are written back without a fence
-   * 2. The end record (same format as begin) is also written back without a fence
-   * 3. sync() executes one sfence after all record writebacks
-   *
-   * During recovery:
-   * - If the end record is missing or does not match the begin record,
-   *   the transaction is incomplete and must be rolled back.
-   */
 };
 
 class SimpleWALLogger : public WALLogger {

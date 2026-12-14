@@ -121,9 +121,13 @@ class XTRATransaction {
 
   virtual ~XTRATransaction() = default;
 
-  void set_logger(WALLogger *logger) { this->logger = logger; }
+  void set_logger(WALLogger *l) {
+    logger = l;
+    cxl_logger = dynamic_cast<CXLWALLogger *>(l);
+  }
 
   WALLogger *get_logger() { return this->logger; }
+  CXLWALLogger *get_cxl_logger() const { return cxl_logger; }
 
   std::size_t commit_unlock_time_us = 0;
   std::size_t commit_work_time_us = 0;
@@ -524,6 +528,7 @@ class XTRATransaction {
   std::vector<XTRARWKey> readSet, writeSet, insertSet, deleteSet;
   std::vector<XTRAScanKey> scanSet;
   WALLogger *logger = nullptr;
+  CXLWALLogger *cxl_logger = nullptr;
   uint64_t txn_random_seed_start = 0;
   uint64_t transaction_id = 0;
   uint64_t straggler_wait_time = 0;

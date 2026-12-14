@@ -247,85 +247,53 @@ class XTRA {
     return cur_version + 1;
   }
 
-  /**
-   * Staging-free logging: write log records directly to CXL memory without DRAM staging.
-   * Worker threads construct redo log records directly in-place within their assigned
-   * log buffers in the shared NHCC region, bypassing local DRAM staging.
-   */
   void write_redo_logs_staging_free(TransactionType &txn, uint64_t commit_tid) {
-    auto *cxl_logger = reinterpret_cast<CXLWALLogger *>(txn.get_logger());
-    uint64_t entry_count = txn.writeSet.size() + txn.insertSet.size() + txn.deleteSet.size();
-    if (cxl_logger == nullptr || entry_count == 0) {
-      return;  // no logging
+    auto *cxl_logger = txn.get_cxl_logger();
+    if (cxl_logger == nullptr) {
+      if (txn.get_logger() != nullptr) {
+        write_redo_logs_with_staging(txn, commit_tid);
+      }
+      return;
     }
 
-    cxl_logger->reset_offset();
-    cxl_logger->write_begin_record(commit_tid, entry_count);
+    // Defer the header until the first actual write, including for empty scans.
+    bool started = false;
+    auto append = [&](uint32_t type, const auto &item, uint64_t word, const void *key,
+                      const void *value) {
+      if (!started) {
+        cxl_logger->begin_frame(commit_tid);
+        started = true;
+      }
+      auto table = db.find_table(item.get_table_id(), item.get_partition_id());
+      cxl_logger->append_redo(type, item.get_table_id(), item.get_partition_id(),
+                              next_version(CoordSlot::getVersion(word)), key, table->key_size(),
+                              value, type == 2 ? 0 : table->value_size());
+    };
 
-    // Redo logging for updates (log_type = 0)
-    auto &writeSet = txn.writeSet;
-    for (size_t i = 0; i < writeSet.size(); ++i) {
-      auto &writeKey = writeSet[i];
-      auto tableId = writeKey.get_table_id();
-      auto partitionId = writeKey.get_partition_id();
-      auto table = db.find_table(tableId, partitionId);
-      auto key_size = table->key_size();
-      auto value_size = table->value_size();
-      auto key = writeKey.get_key();
-      auto value = writeKey.get_value();
-      auto version = CoordSlot::getVersion(writeKey.get_meta_word());
-      DCHECK(key);
-      DCHECK(value);
-
-      uint64_t new_version = next_version(version);
-      // Write directly to CXL without DRAM staging
-      cxl_logger->write_log_record_direct(0, tableId, partitionId, new_version, key, key_size,
-                                          value, value_size);
+    // Locked reads carry the snapshots and values installed by write_and_replicate.
+    for (auto &item : txn.readSet) {
+      if (item.get_write_lock_bit()) {
+        append(0, item, item.get_meta_word(), item.get_key(), item.get_value());
+      }
     }
-
-    // Keep scan-for-update logging behavior aligned with the Tigon baseline.
-
-    // Redo logging for inserts (log_type = 1)
-    auto &insertSet = txn.insertSet;
-    for (size_t i = 0; i < insertSet.size(); ++i) {
-      auto &insertKey = insertSet[i];
-      auto tableId = insertKey.get_table_id();
-      auto partitionId = insertKey.get_partition_id();
-      auto table = db.find_table(tableId, partitionId);
-      auto key_size = table->key_size();
-      auto value_size = table->value_size();
-      auto key = insertKey.get_key();
-      auto value = insertKey.get_value();
-      auto version = CoordSlot::getVersion(insertKey.get_meta_word());
-      DCHECK(key);
-      DCHECK(value);
-
-      uint64_t new_version = next_version(version);
-      // Write directly to CXL without DRAM staging
-      cxl_logger->write_log_record_direct(1, tableId, partitionId, new_version, key, key_size,
-                                          value, value_size);
+    // Only scan rows are locked and deleted by XTRA. deleteSet repeats their keys
+    // for staged logging without carrying the locked versions.
+    for (auto &scan : txn.scanSet) {
+      auto type = scan.get_request_type();
+      if (type != XTRAScanKey::SCAN_FOR_UPDATE && type != XTRAScanKey::SCAN_FOR_DELETE) {
+        continue;
+      }
+      auto &rows = *static_cast<std::vector<ITable::row_entity> *>(scan.get_scan_res_vec());
+      for (auto &row : rows) {
+        append(type == XTRAScanKey::SCAN_FOR_DELETE ? 2 : 0, scan, row.version, row.key, row.data);
+      }
     }
-
-    // Redo logging for deletes (log_type = 2)
-    auto &deleteSet = txn.deleteSet;
-    for (size_t i = 0; i < deleteSet.size(); ++i) {
-      auto &deleteKey = deleteSet[i];
-      auto tableId = deleteKey.get_table_id();
-      auto partitionId = deleteKey.get_partition_id();
-      auto table = db.find_table(tableId, partitionId);
-      auto key_size = table->key_size();
-      auto key = deleteKey.get_key();
-      auto version = CoordSlot::getVersion(deleteKey.get_meta_word());
-      DCHECK(key);
-
-      uint64_t new_version = next_version(version);
-      // Write directly to CXL without DRAM staging (no value for deletes)
-      cxl_logger->write_log_record_direct(2, tableId, partitionId, new_version, key, key_size,
-                                          nullptr, 0);
+    for (auto &item : txn.insertSet) {
+      append(1, item, item.get_meta_word(), item.get_key(), item.get_value());
     }
-
-    cxl_logger->write_begin_record(commit_tid, entry_count);
-    cxl_logger->sync();
+    if (started) {
+      cxl_logger->publish_frame();
+    }
   }
 
   /**
@@ -365,7 +333,6 @@ class XTRA {
       int log_type = 0;  // 0 stands for update
       uint64_t new_version = next_version(version);
 
-      // Build log record in DRAM buffer with same binary format as staging-free
       // Format: [log_type:4B] [tableId:4B] [partitionId:4B] [version:8B] [key] [value]
       std::string log_record;
       log_record.resize(sizeof(log_type) + sizeof(tableId) + sizeof(partitionId) +
@@ -407,7 +374,6 @@ class XTRA {
       int log_type = 1;  // 1 stands for insert
       uint64_t new_version = next_version(version);
 
-      // Build log record in DRAM buffer with same binary format as staging-free
       // Format: [log_type:4B] [tableId:4B] [partitionId:4B] [version:8B] [key] [value]
       std::string log_record;
       log_record.resize(sizeof(log_type) + sizeof(tableId) + sizeof(partitionId) +
@@ -444,7 +410,6 @@ class XTRA {
       int log_type = 2;  // 2 stands for delete
       uint64_t new_version = next_version(version);
 
-      // Build log record in DRAM buffer with same binary format as staging-free
       // Format: [log_type:4B] [tableId:4B] [partitionId:4B] [version:8B] [key]
       std::string log_record;
       log_record.resize(sizeof(log_type) + sizeof(tableId) + sizeof(partitionId) +

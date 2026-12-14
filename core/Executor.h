@@ -77,7 +77,8 @@ class Executor : public Worker {
     // CRITICAL: Initialize CoordDirThreadId in the actual worker thread
     // This must be done here (not in constructor) because thread_local variables
     // are per-thread and the constructor runs in the main thread
-    if (context.protocol == "XTRA") {
+    const bool is_xtra = context.protocol == "XTRA";
+    if (is_xtra) {
       star::InitCoordDirThreadId(context.host_id, context.worker_num, id);
     }
 
@@ -88,6 +89,8 @@ class Executor : public Worker {
     if (global_ebr_meta != nullptr) {
       global_ebr_meta->thread_init_ebr_meta(context.host_id, id);
     }
+
+    auto *wal = is_xtra ? dynamic_cast<CXLWALLogger *>(logger) : nullptr;
 
     uint64_t last_seed = 0;
 
@@ -132,6 +135,9 @@ class Executor : public Worker {
           setupHandlers(*transaction);
         }
 
+        if (wal) {
+          wal->prepare_transaction();
+        }
         global_ebr_meta->enter_critical_section();
         auto result = transaction->execute(id);
         if (result == TransactionResult::READY_TO_COMMIT) {
