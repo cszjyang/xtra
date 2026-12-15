@@ -145,6 +145,9 @@ if(NOT ENABLE_LAMPORT_FAST)
     endforeach()
 endif()
 
+add_executable(wal_frame_test EXCLUDE_FROM_ALL tests/wal_frame_test.cpp)
+target_link_libraries(wal_frame_test misc_cpp Folly::folly)
+
 # Clang-format target
 find_program(CLANG_FORMAT_EXE
   NAMES clang-format-15 clang-format-14 clang-format

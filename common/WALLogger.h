@@ -5,10 +5,12 @@
 #pragma once
 
 #include <fcntl.h>
+#include <folly/hash/Checksum.h>
 #include <glog/logging.h>
 #include <immintrin.h>
 #include <stdio.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -556,8 +558,8 @@ class CXLWALLogger : public WALLogger {
   static constexpr uint64_t kMagic = 0x584c57414c303031ULL;
 
   // CRC32C covers the header and every byte of the redo payload.
-  static uint64_t checksum(const char *p, size_t size) {
-    uint64_t crc = 0;
+  static uint32_t checksum(const void *data, size_t size, uint32_t crc = 0) {
+    auto *p = static_cast<const char *>(data);
     while (size >= sizeof(uint64_t)) {
       uint64_t word;
       memcpy(&word, p, sizeof(word));
@@ -571,8 +573,18 @@ class CXLWALLogger : public WALLogger {
     return crc;
   }
 
+  static void writeback_completed(char *buffer, size_t previous, size_t current) {
+    // Keep line zero dirty until both header counters are final.
+    size_t line = std::max(previous / kCXLCacheLineSize, size_t{1});
+    for (; line < current / kCXLCacheLineSize; ++line) {
+      _mm_clwb(buffer + line * kCXLCacheLineSize);
+    }
+  }
+
   alignas(64) char buffer[max_buffer_size];
+  uint64_t frame_tid = 0;
   uint64_t offset = 0;
+  uint32_t payload_crc = 0;
   uint32_t entries = 0;
 
  public:
@@ -589,6 +601,8 @@ class CXLWALLogger : public WALLogger {
     uint32_t value_size;
     uint32_t reserved;
   };
+
+  static_assert(sizeof(Header) == 24 && sizeof(RecordHeader) == 32 && sizeof(Trailer) == 32);
 
   // Views are valid only while the failed worker's buffer is frozen.
   struct RedoRecord {
@@ -612,9 +626,9 @@ class CXLWALLogger : public WALLogger {
   }
 
   void begin_frame(uint64_t tid) {
-    Header header{kMagic, tid, 0, 0};
-    memcpy(buffer, &header, sizeof(header));
-    offset = sizeof(header);
+    frame_tid = tid;
+    payload_crc = 0;
+    offset = sizeof(Header);
     entries = 0;
   }
 
@@ -622,14 +636,18 @@ class CXLWALLogger : public WALLogger {
                    const void *key, uint32_t key_size, const void *value, uint32_t value_size) {
     RecordHeader record{version, type, table, partition, key_size, value_size, 0};
     CHECK_LE(offset + sizeof(record) + key_size + value_size + sizeof(Trailer), max_buffer_size);
-    memcpy(buffer + offset, &record, sizeof(record));
-    offset += sizeof(record);
-    memcpy(buffer + offset, key, key_size);
-    offset += key_size;
+    const auto previous = offset;
+    auto append = [&](const void *data, size_t size) {
+      payload_crc = checksum(data, size, payload_crc);
+      memcpy(buffer + offset, data, size);
+      offset += size;
+    };
+    append(&record, sizeof(record));
+    append(key, key_size);
     if (value_size) {
-      memcpy(buffer + offset, value, value_size);
-      offset += value_size;
+      append(value, value_size);
     }
+    writeback_completed(buffer, previous, offset);
     ++entries;
   }
 
@@ -637,16 +655,21 @@ class CXLWALLogger : public WALLogger {
     if (!entries) {
       return;
     }
-    Header header;
-    memcpy(&header, buffer, sizeof(header));
-    header.entry_count = entries;
-    header.payload_bytes = offset - sizeof(header);
+    Header header{kMagic, frame_tid, entries, static_cast<uint32_t>(offset - sizeof(Header))};
     memcpy(buffer, &header, sizeof(header));
-    Trailer end{header, checksum(buffer, offset)};
-    // A matching trailer must never reach the pool before the entire body.
-    cxl_writeback_range(buffer, offset);
+    _mm_clwb(buffer);
+    if (offset > kCXLCacheLineSize && offset % kCXLCacheLineSize) {
+      _mm_clwb(buffer + offset - 1);
+    }
+
+    // Combine zero-seeded CRCs in wire order without rereading the payload.
+    const auto crc = folly::crc32c_combine(checksum(&header, sizeof(header)), payload_crc,
+                                           header.payload_bytes);
+    Trailer end{header, crc};
+    _mm_sfence();  // The whole body must reach the pool before the trailer.
     memcpy(buffer + offset, &end, sizeof(end));
-    cxl_writeback_range(buffer + offset, sizeof(end));
+    cxl_writeback_range_no_fence(buffer + offset, sizeof(end));
+    _mm_sfence();
   }
 
   bool read_frame(std::vector<RedoRecord> &records) {

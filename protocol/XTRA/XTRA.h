@@ -7,6 +7,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -27,6 +28,12 @@ void recovery_test_event(RecoveryEvent event, XTRATransaction &txn);
 
 template <class Database>
 class XTRA {
+  struct RedoTable {
+    uint32_t value_size;
+    uint16_t key_size;
+  };
+  inline static std::array<RedoTable, 64> redo_tables{};
+
  public:
   using DatabaseType = Database;
   using MetaDataType = std::atomic<uint64_t>;
@@ -40,6 +47,20 @@ class XTRA {
 
   XTRA(DatabaseType &db, const ContextType &context, Partitioner &partitioner)
       : db(db), context(context), partitioner(partitioner) {}
+
+  // All partitions use the same schema. Populate once before creating workers.
+  static void initialize_redo_tables(DatabaseType &db) {
+    const auto count = db.get_table_num_per_partition();
+    CHECK_LE(count, redo_tables.size());
+    for (size_t t = 0; t < count; ++t) {
+      auto *table = db.find_table(t, 0);
+      const auto key_size = table->key_size();
+      const auto value_size = table->value_size();
+      CHECK_LE(key_size, UINT16_MAX);
+      CHECK_LE(value_size, UINT32_MAX);
+      redo_tables[t] = {static_cast<uint32_t>(value_size), static_cast<uint16_t>(key_size)};
+    }
+  }
 
   uint64_t generate_tid(TransactionType &txn) {
     auto &readSet = txn.readSet;
@@ -279,10 +300,10 @@ class XTRA {
         cxl_logger->begin_frame(commit_tid);
         started = true;
       }
-      auto table = db.find_table(item.get_table_id(), item.get_partition_id());
+      const auto &table = redo_tables[item.get_table_id()];
       cxl_logger->append_redo(type, item.get_table_id(), item.get_partition_id(),
-                              next_version(CoordSlot::getVersion(word)), key, table->key_size(),
-                              value, type == 2 ? 0 : table->value_size());
+                              next_version(CoordSlot::getVersion(word)), key, table.key_size,
+                              value, type == 2 ? 0 : table.value_size);
     };
 
     // Locked reads carry the snapshots and values installed by write_and_replicate.

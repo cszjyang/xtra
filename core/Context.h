@@ -32,6 +32,7 @@ class Context {
   std::size_t io_thread_num = 1;
   std::string protocol;
   bool host_recovery = false;
+  bool detailed_timing = false;
   bool xtra_read_wait = true;
   std::string replica_group;
   std::string lock_manager;

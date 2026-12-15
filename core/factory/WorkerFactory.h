@@ -89,6 +89,7 @@ class WorkerFactory {
 
       workers.push_back(manager);
     } else if (context.protocol == "XTRA") {
+      XTRA<Database>::initialize_redo_tables(db);
       // n worker + 1 manager
       using TransactionType = star::XTRATransaction;
       using WorkloadType = typename InferType<Context>::template WorkloadType<TransactionType>;

@@ -76,6 +76,7 @@ class Executor : public Worker {
   ~Executor() = default;
 
   void start() override {
+    ScopedTimer::enabled = context.detailed_timing;
     LOG(INFO) << "Executor " << id << " starts.";
 
     // CRITICAL: Initialize CoordDirThreadId in the actual worker thread
@@ -434,27 +435,31 @@ class Executor : public Worker {
     if (!txn.distributed_transaction) {
       local_latency.add(latency);
 
-      local_txn_stall_time_pct.add(txn.get_stall_time());
-      local_txn_commit_work_time_pct.add(txn.get_commit_work_time());
-      local_txn_commit_write_back_time_pct.add(txn.get_commit_write_back_time());
-      local_txn_commit_unlock_time_pct.add(txn.get_commit_unlock_time());
-      local_txn_local_work_time_pct.add(txn.get_local_work_time());
-      local_txn_remote_work_time_pct.add(txn.get_remote_work_time());
-      local_txn_commit_persistence_time_pct.add(txn.get_commit_persistence_time());
-      local_txn_commit_prepare_time_pct.add(txn.get_commit_prepare_time());
-      local_txn_commit_replication_time_pct.add(txn.get_commit_replication_time());
+      if (ScopedTimer::enabled) {
+        local_txn_stall_time_pct.add(txn.get_stall_time());
+        local_txn_commit_work_time_pct.add(txn.get_commit_work_time());
+        local_txn_commit_write_back_time_pct.add(txn.get_commit_write_back_time());
+        local_txn_commit_unlock_time_pct.add(txn.get_commit_unlock_time());
+        local_txn_local_work_time_pct.add(txn.get_local_work_time());
+        local_txn_remote_work_time_pct.add(txn.get_remote_work_time());
+        local_txn_commit_persistence_time_pct.add(txn.get_commit_persistence_time());
+        local_txn_commit_prepare_time_pct.add(txn.get_commit_prepare_time());
+        local_txn_commit_replication_time_pct.add(txn.get_commit_replication_time());
+      }
     } else {
       dist_latency.add(latency);
 
-      dist_txn_stall_time_pct.add(txn.get_stall_time());
-      dist_txn_commit_work_time_pct.add(txn.get_commit_work_time());
-      dist_txn_commit_write_back_time_pct.add(txn.get_commit_write_back_time());
-      dist_txn_commit_unlock_time_pct.add(txn.get_commit_unlock_time());
-      dist_txn_local_work_time_pct.add(txn.get_local_work_time());
-      dist_txn_remote_work_time_pct.add(txn.get_remote_work_time());
-      dist_txn_commit_persistence_time_pct.add(txn.get_commit_persistence_time());
-      dist_txn_commit_prepare_time_pct.add(txn.get_commit_prepare_time());
-      dist_txn_commit_replication_time_pct.add(txn.get_commit_replication_time());
+      if (ScopedTimer::enabled) {
+        dist_txn_stall_time_pct.add(txn.get_stall_time());
+        dist_txn_commit_work_time_pct.add(txn.get_commit_work_time());
+        dist_txn_commit_write_back_time_pct.add(txn.get_commit_write_back_time());
+        dist_txn_commit_unlock_time_pct.add(txn.get_commit_unlock_time());
+        dist_txn_local_work_time_pct.add(txn.get_local_work_time());
+        dist_txn_remote_work_time_pct.add(txn.get_remote_work_time());
+        dist_txn_commit_persistence_time_pct.add(txn.get_commit_persistence_time());
+        dist_txn_commit_prepare_time_pct.add(txn.get_commit_prepare_time());
+        dist_txn_commit_replication_time_pct.add(txn.get_commit_replication_time());
+      }
       // Accumulate distributed transaction latency statistics
       total_dist_txn_latency.fetch_add(latency);
       total_dist_txn_remote_work_time.fetch_add(txn.get_remote_work_time());

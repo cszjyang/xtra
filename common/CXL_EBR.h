@@ -1,12 +1,18 @@
 //
-// Epoch-based memory reclaimation across a CXL pod
+// Epoch-based memory reclamation across a CXL pod
 //
 
 #pragma once
 
 #include <glog/logging.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <vector>
+
+#include "common/CXLCacheOps.h"
 #include "common/CXLMemory.h"
-#include "stdint.h"
 
 namespace star {
 
@@ -14,11 +20,8 @@ class CXL_EBR {
  public:
   static constexpr uint64_t max_ebr_retiring_memory = 1 * 1024 * 1024;  // 1MB
 
-  // 0 - max_epoch
-  static constexpr uint64_t max_epoch = 3;
-
   static constexpr uint64_t max_host_num = 8;
-  static constexpr uint64_t max_thread_num = 5;
+  static constexpr uint64_t max_thread_num = 8;
 
   // try to advance global epoch when we have more than this number of garbage
   static constexpr uint64_t epoch_advance_threshold = 100;
@@ -32,144 +35,99 @@ class CXL_EBR {
     uint64_t category;
   };
 
-  // per-thread EBR metadata in local DRAM
+  struct RetiredBatch {
+    uint64_t epoch;
+    std::vector<retired_object> objects;
+  };
+
   struct EBRMetaLocal {
     uint64_t host_id;
     uint64_t thread_id;
-    bool is_initialized;
+    bool is_initialized = false;
+    std::deque<RetiredBatch> retired;
+    uint64_t pending = 0;
+    uint64_t polls = 0;
 
-    uint64_t last_freed_epoch;
-
-    std::vector<retired_object> retired_objects[max_epoch];
-
-    // statistics
     Percentile<uint64_t> garbage_size;
-    uint64_t max_garbage_size;
+    uint64_t max_garbage_size = 0;
   };
 
-  // per-thread EBR metadata in CXL
-  struct EBRMetaCXL {
-    std::atomic<uint64_t> local_epoch{0};  // local epoch always <= global epoch
+  // Each worker writes back only its own line, even on non-coherent hosts.
+  struct alignas(64) EBRMetaCXL {
+    std::atomic<uint64_t> local_epoch{0};
   };
+  static_assert(sizeof(EBRMetaCXL) == 64);
 
   CXL_EBR(uint64_t host_num, uint64_t thread_num)
-      : host_num(host_num), thread_num(thread_num) {}
+      : host_num(host_num), thread_num(thread_num) {
+    CHECK_LE(host_num, max_host_num);
+    CHECK_LE(thread_num, max_thread_num);
+  }
 
   void thread_init_ebr_meta(uint64_t host_id, uint64_t thread_id) {
-    static std::atomic<uint64_t> thread_id_candidate{0};
-
-    EBRMetaLocal &local_ebr_meta = get_local_ebr_meta();
-
-    local_ebr_meta.host_id = host_id;
-    local_ebr_meta.thread_id = thread_id_candidate++;
-    local_ebr_meta.is_initialized = true;
-
-    local_ebr_meta.last_freed_epoch = 0;
-
-    for (uint64_t i = 0; i < max_epoch; i++) {
-      local_ebr_meta.retired_objects[i].clear();
-    }
-
-    local_ebr_meta.garbage_size.clear();
-    local_ebr_meta.max_garbage_size = 0;
-
-    LOG(INFO) << "init local EBR metadata, host_id = " << local_ebr_meta.host_id
-              << " thread_id = " << local_ebr_meta.thread_id;
+    CHECK_LT(host_id, host_num);
+    CHECK_LT(thread_id, thread_num);
+    auto &local = get_local_ebr_meta();
+    local.host_id = host_id;
+    local.thread_id = thread_id;
+    local.is_initialized = true;
+    LOG(INFO) << "init local EBR metadata, host_id = " << host_id << " thread_id = " << thread_id;
   }
 
   void add_retired_object(void *ptr, uint64_t size, uint64_t category) {
-    EBRMetaLocal &local_ebr_meta = get_local_ebr_meta();
-    uint64_t host_id = local_ebr_meta.host_id;
-    uint64_t thread_id = local_ebr_meta.thread_id;
-
-    EBRMetaCXL &cxl_ebr_meta = cxl_ebr_meta_vec[host_id][thread_id];
-    uint64_t cur_local_epoch = cxl_ebr_meta.local_epoch.load(std::memory_order_acquire);
-
-    // add the object to the list of the current local epoch
-    std::vector<retired_object> &cur_retired_object_list =
-        local_ebr_meta.retired_objects[cur_local_epoch % max_epoch];
-    retired_object object(ptr, size, category);
-    cur_retired_object_list.push_back(object);
+    auto &local = get_local_ebr_meta();
+    // Another worker may have advanced the epoch since we entered.
+    const auto epoch = read_global_epoch();
+    if (local.retired.empty() || local.retired.back().epoch != epoch) {
+      local.retired.push_back({epoch, {}});
+    }
+    local.retired.back().objects.emplace_back(ptr, size, category);
+    ++local.pending;
   }
 
-  bool is_thread_initialized() {
-    EBRMetaLocal &local_ebr_meta = get_local_ebr_meta();
-    return local_ebr_meta.is_initialized;
-  }
+  bool is_thread_initialized() { return get_local_ebr_meta().is_initialized; }
 
   void enter_critical_section() {
-    EBRMetaLocal &local_ebr_meta = get_local_ebr_meta();
-    uint64_t host_id = local_ebr_meta.host_id;
-    uint64_t thread_id = local_ebr_meta.thread_id;
-
-    EBRMetaCXL &cxl_ebr_meta = cxl_ebr_meta_vec[host_id][thread_id];
-    uint64_t cur_local_epoch = cxl_ebr_meta.local_epoch.load(std::memory_order_acquire);
-
-    // load global epoch
-    uint64_t cur_global_epoch = global_epoch.load(std::memory_order_acquire);
-
-    if (cur_global_epoch == cur_local_epoch) {
-      std::vector<retired_object> &cur_retired_object_list =
-          local_ebr_meta.retired_objects[cur_local_epoch % max_epoch];
-
-      // try to advance the global epoch
-      if (cur_retired_object_list.size() >= epoch_advance_threshold) {
-        bool advance_global_ebr = true;
-
-        // check if all other threads have entered the current epoch
-        for (uint64_t i = 0; i < host_num; i++) {
-          for (uint64_t j = 0; j < thread_num; j++) {
-            uint64_t local_epoch =
-                cxl_ebr_meta_vec[i][j].local_epoch.load(std::memory_order_acquire);
-            if (local_epoch < cur_global_epoch) {  // local epoch might be larger than
-                                                   // 'cur_global_epoch' because of race conditions
-              advance_global_ebr = false;
-              break;
-            }
-          }
-        }
-
-        // advance the global epoch
-        if (advance_global_ebr == true) {
-          uint64_t new_global_epoch = cur_global_epoch + 1;
-          global_epoch.compare_exchange_strong(cur_global_epoch, new_global_epoch,
-                                               std::memory_order_acq_rel);
-        }
-      }
-    } else {
-      CHECK(cur_global_epoch > cur_local_epoch);
+    auto &local = get_local_ebr_meta();
+#if ENABLE_LAMPORT_FAST
+    // Poll in batches. A single publisher avoids cross-host CAS on NHCC memory.
+    if (++local.polls < epoch_advance_threshold) {
+      return;
     }
-
-    // reload global epoch
-    cur_global_epoch = global_epoch.load(std::memory_order_acquire);
-
-    // update local epoch if necessary
-    if (cur_local_epoch < cur_global_epoch) {
-      CHECK(cur_local_epoch == cur_global_epoch - 1);
-      cxl_ebr_meta.local_epoch.store(cur_global_epoch, std::memory_order_release);
-    }
-
-    // now it is time to reclaim garbage in local_epoch - 2
-    if (cur_global_epoch >= 2) {
-      uint64_t epoch_to_reclaim = cur_global_epoch - 2;
-      if (epoch_to_reclaim > local_ebr_meta.last_freed_epoch) {
-        CHECK(epoch_to_reclaim == local_ebr_meta.last_freed_epoch + 1);
-        uint64_t gc_size = 0;
-        std::vector<retired_object> &retired_object_list_to_reclaim =
-            local_ebr_meta.retired_objects[epoch_to_reclaim % max_epoch];
-
-        for (uint64_t i = 0; i < retired_object_list_to_reclaim.size(); i++) {
-          cxlalloc_free(retired_object_list_to_reclaim[i].ptr);
-          gc_size += retired_object_list_to_reclaim[i].size;
-        }
-
-        local_ebr_meta.garbage_size.add(gc_size);
-        if (gc_size > local_ebr_meta.max_garbage_size) {
-          local_ebr_meta.max_garbage_size = gc_size;
-        }
-        local_ebr_meta.last_freed_epoch = epoch_to_reclaim;
-        retired_object_list_to_reclaim.clear();
+    local.polls = 0;
+    const bool advance = local.host_id == 0 && local.thread_id == 0;
+#else
+    const bool advance = local.pending >= epoch_advance_threshold;
+#endif
+    auto &slot = cxl_ebr_meta_vec[local.host_id][local.thread_id];
+    const auto announced = slot.local_epoch.load(std::memory_order_relaxed);
+    auto epoch = read_global_epoch();
+    if (advance && announced == epoch && all_announced(epoch)) {
+      if (global_epoch.compare_exchange_strong(epoch, epoch + 1, std::memory_order_acq_rel)) {
+        ++epoch;
+#if ENABLE_LAMPORT_FAST
+        cxl_writeback_range(&global_epoch, sizeof(global_epoch));
+#endif
       }
+    }
+    if (announced == epoch) {
+      return;
+    }
+    slot.local_epoch.store(epoch, std::memory_order_release);
+#if ENABLE_LAMPORT_FAST
+    cxl_writeback_range(&slot, sizeof(slot));
+#endif
+    while (!local.retired.empty() && epoch >= local.retired.front().epoch + 2) {
+      auto &batch = local.retired.front();
+      uint64_t gc_size = 0;
+      for (const auto &object : batch.objects) {
+        cxlalloc_free(object.ptr);
+        gc_size += object.size;
+      }
+      local.pending -= batch.objects.size();
+      local.garbage_size.add(gc_size);
+      local.max_garbage_size = std::max(local.max_garbage_size, gc_size);
+      local.retired.pop_front();
     }
   }
 
@@ -189,6 +147,27 @@ class CXL_EBR {
   }
 
  private:
+  uint64_t read_global_epoch() {
+#if ENABLE_LAMPORT_FAST
+    cxl_invalidate_range_before_read(&global_epoch, sizeof(global_epoch));
+#endif
+    return global_epoch.load(std::memory_order_acquire);
+  }
+
+  bool all_announced(uint64_t epoch) {
+    for (uint64_t i = 0; i < host_num; ++i) {
+#if ENABLE_LAMPORT_FAST
+      cxl_invalidate_range_before_read(cxl_ebr_meta_vec[i], thread_num * sizeof(EBRMetaCXL));
+#endif
+      for (uint64_t j = 0; j < thread_num; ++j) {
+        if (cxl_ebr_meta_vec[i][j].local_epoch.load(std::memory_order_acquire) < epoch) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   static EBRMetaLocal &get_local_ebr_meta() {
     static thread_local EBRMetaLocal local_ebr_meta;
     return local_ebr_meta;

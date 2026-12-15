@@ -824,14 +824,17 @@ class Host {
   }
 
   void initCXLEBR() {
-    int i = 0;
     void *tmp = NULL;
 
     if (id == 0) {
       // initialize global EBR metadata in CXL shared memory
       global_ebr_meta = reinterpret_cast<CXL_EBR *>(
           cxl_memory.cxlalloc_malloc_wrapper(sizeof(CXL_EBR), CXLMemory::MISC_ALLOCATION));
+      CHECK_EQ(reinterpret_cast<uintptr_t>(global_ebr_meta) % alignof(CXL_EBR), 0u);
       new (global_ebr_meta) CXL_EBR(context.host_num, context.worker_num);
+#if ENABLE_LAMPORT_FAST
+      cxl_writeback_range(global_ebr_meta, sizeof(CXL_EBR));
+#endif
       CXLMemory::commit_shared_data_initialization(CXLMemory::cxl_global_ebr_meta_root_index,
                                                    global_ebr_meta);
       LOG(INFO) << "created global CXL EBR metadata, vaddr: " << std::hex << global_ebr_meta
@@ -839,6 +842,9 @@ class Host {
     } else {
       CXLMemory::wait_and_retrieve_cxl_shared_data(CXLMemory::cxl_global_ebr_meta_root_index, &tmp);
       global_ebr_meta = reinterpret_cast<CXL_EBR *>(tmp);
+#if ENABLE_LAMPORT_FAST
+      cxl_invalidate_range_before_read(global_ebr_meta, sizeof(CXL_EBR));
+#endif
       LOG(INFO) << "retrieved global CXL EBR metadata, vaddr: " << std::hex << global_ebr_meta;
     }
   }

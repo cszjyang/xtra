@@ -6,6 +6,8 @@
 
 #include <chrono>
 #include <functional>
+#include <utility>
+
 namespace star {
 
 class Time {
@@ -20,15 +22,27 @@ class Time {
 
 class ScopedTimer {
  public:
-  ScopedTimer(std::function<void(uint64_t)> f) : call_on_destructor(f) {
-    startTime = std::chrono::steady_clock::now();
+  inline static thread_local bool enabled = false;
+
+  template <typename Callback>
+  explicit ScopedTimer(Callback &&cb) {
+    if (enabled) {
+      call_on_destructor = std::forward<Callback>(cb);
+      reset();
+    }
   }
 
   void reset() {
-    startTime = std::chrono::steady_clock::now();
-    ended = false;
+    if (call_on_destructor) {
+      startTime = std::chrono::steady_clock::now();
+      ended = false;
+    }
   }
+
   void end() {
+    if (ended) {
+      return;
+    }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - startTime)
                   .count();
@@ -36,12 +50,10 @@ class ScopedTimer {
     ended = true;
   }
 
-  ~ScopedTimer() {
-    if (!ended) {
-      end();
-    }
-  }
-  bool ended = false;
+  ~ScopedTimer() { end(); }
+
+ private:
+  bool ended = true;
   std::chrono::steady_clock::time_point startTime;
   std::function<void(uint64_t)> call_on_destructor;
 };
