@@ -12,6 +12,9 @@
 #include "benchmark/tpcc/Storage.h"
 #include "benchmark/tpcc/Transaction.h"
 #include "core/Partitioner.h"
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+#include "tests/TPCCRecovery.h"
+#endif
 
 namespace star {
 
@@ -43,6 +46,12 @@ class Workload {
 
   std::unique_ptr<TransactionType> next_transaction(ContextType &context, std::size_t partition_id,
                                                     std::size_t worker_id) {
+#ifdef XTRA_RECOVERY_FAULT_INJECT
+    if (context.host_recovery) {
+      return std::make_unique<RecoveryTransaction<Transaction>>(
+          host_id, partition_id, db, context, random, partitioner);
+    }
+#endif
     int x = random.uniform_dist(1, 100);
     std::unique_ptr<TransactionType> p;
 

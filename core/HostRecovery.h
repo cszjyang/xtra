@@ -67,26 +67,34 @@ class RecoveryTables {
   using Row = XTRAMetadataShared;
   using Index = boost::interprocess::offset_ptr<void>;
   struct Schema {
-    size_t key_size;
-    size_t value_size;
-    Row *(*lookup)(void *, const void *, uint64_t &);
+    size_t key_size = 0;
+    size_t value_size = 0;
+    Row *(*lookup)(void *, const void *, uint64_t &) = nullptr;
   };
+
+  bool is_shared(size_t table) const {
+    return table < schemas.size() && schemas[table].lookup != nullptr;
+  }
 
   template <class Table>
   void add() {
     using TreeTable = CXLTableBTreeOLC_NHCC<typename Table::key, typename Table::KeyComparator>;
-    CHECK_EQ(Table::tableID, schemas.size());
-    schemas.push_back({sizeof(typename Table::key), sizeof(typename Table::value),
-                       [](void *index, const void *bytes, uint64_t &plain_key) -> Row * {
-                         typename Table::key key;
-                         memcpy(&key, bytes, sizeof(key));
-                         plain_key = key.get_plain_key();
-                         typename TreeTable::BTreeOLCValue value;
-                         auto *tree = static_cast<typename TreeTable::CXLBTree *>(index);
-                         return tree->lookupImmutable(key, value)
-                                    ? static_cast<Row *>(value.row.get())
-                                    : nullptr;
-                       }});
+    const auto id = Table::tableID;
+    CHECK(!is_shared(id));
+    if (id >= schemas.size()) {
+      schemas.resize(id + 1);
+    }
+    schemas[id] = {sizeof(typename Table::key), sizeof(typename Table::value),
+                   [](void *index, const void *bytes, uint64_t &plain_key) -> Row * {
+                     typename Table::key key;
+                     memcpy(&key, bytes, sizeof(key));
+                     plain_key = key.get_plain_key();
+                     typename TreeTable::BTreeOLCValue value;
+                     auto *tree = static_cast<typename TreeTable::CXLBTree *>(index);
+                     return tree->lookupImmutable(key, value)
+                                ? static_cast<Row *>(value.row.get())
+                                : nullptr;
+                   }};
   }
 
   void attach(size_t partition_count) {
@@ -97,7 +105,7 @@ class RecoveryTables {
   }
 
   Row *lookup(size_t table, size_t partition, const void *key, uint64_t &plain_key) const {
-    CHECK_LT(table, schemas.size());
+    CHECK(is_shared(table));
     CHECK_LT(partition, partitions);
     auto *index = indexes[table * partitions + partition].get();
     CHECK(index);
@@ -160,7 +168,11 @@ class HostRecovery {
   void group_redo(Slots &held, const std::vector<Record> &records) {
     for (auto &record : records) {
       auto &h = record.header;
-      CHECK_LT(h.table, tables.schemas.size());
+      // Private DRAM records are part of the checksummed frame but have no
+      // shared row or directory ownership for a survivor to restore.
+      if (!tables.is_shared(h.table)) {
+        continue;
+      }
       const auto &schema = tables.schemas[h.table];
       CHECK_EQ(h.key_size, schema.key_size);
       CHECK_EQ(h.value_size, h.type == 2 ? 0 : schema.value_size);

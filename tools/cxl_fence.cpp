@@ -9,6 +9,10 @@ int main(int argc, char **argv) {
   using namespace star;
   google::InitGoogleLogging(argv[0]);
   FLAGS_logtostderr = true;
+  if (ENABLE_LAMPORT_FAST) {
+    std::cerr << "Host recovery requires an HCC build\n";
+    return 1;
+  }
   uint32_t args[] = {0, 8, 1};
   if (argc < 2 || argc > 4) {
     std::cerr << "Usage: cxl_fence <failed_host_id> [hosts_num] [workers_per_host]\n";

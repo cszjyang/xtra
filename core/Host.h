@@ -45,6 +45,7 @@ struct RecoveryTest {
   HostRecovery::Clock::time_point inject_at;
   std::atomic<bool> pause{false}, paused{false}, workers_stopped{false};
   bool selected = false;
+  bool is_tpcc = false;
   size_t remaining = 0;
 
   template <class Context>
@@ -57,8 +58,10 @@ struct RecoveryTest {
     host = context.host_id;
     if constexpr (std::is_same_v<Context, ycsb::Context>) {
       keys = context.keysPerPartition;
-    } else {
+    } else if constexpr (std::is_same_v<Context, smallbank::Context>) {
       keys = context.accountsPerPartition;
+    } else {
+      is_tpcc = true;
     }
     trace.open(directory + "/trace-" + std::to_string(host) + ".bin", std::ios::binary);
     CHECK(trace);
@@ -85,17 +88,38 @@ struct RecoveryTest {
       auto word = global_coord_dir->slot_at(i)->word.load();
       file.write(reinterpret_cast<const char *>(&word), sizeof(word));
     }
-    for (size_t table = 0; table < tables.schemas.size(); ++table) {
+    auto capture = [&](size_t table, size_t partition, const void *key, uint64_t expected) {
       auto size = tables.schemas[table].value_size;
-      for (uint64_t key = 0; key < keys * tables.partitions; ++key) {
-        uint64_t plain_key, word;
-        auto *row = tables.lookup(table, key / keys, &key, plain_key);
-        cxl_invalidate_range_before_read(row, sizeof(*row) + size);
-        CHECK_EQ(key, plain_key);
-        CHECK(row->is_valid_for(key));
-        auto slot = global_coord_dir->get_slot(row, word);
-        write_row(file, table, key, global_coord_dir->get_slot_index(slot),
-                  CoordSlot::getVersion(word), row->data, size);
+      uint64_t plain_key, word;
+      auto *row = tables.lookup(table, partition, key, plain_key);
+      cxl_invalidate_range_before_read(row, sizeof(*row) + size);
+      CHECK_EQ(expected, plain_key);
+      CHECK(row->is_valid_for(plain_key));
+      auto slot = global_coord_dir->get_slot(row, word);
+      write_row(file, table, plain_key, global_coord_dir->get_slot_index(slot),
+                CoordSlot::getVersion(word), row->data, size);
+    };
+    if (is_tpcc) {
+      for (int32_t w = 1; w <= static_cast<int32_t>(tables.partitions); ++w) {
+        auto save = [&](size_t table, const auto &key) {
+          capture(table, w - 1, &key, key.get_plain_key());
+        };
+        save(tpcc::warehouse::tableID, tpcc::warehouse::key(w));
+        for (int32_t d = 1; d <= DISTRICT_PER_WAREHOUSE; ++d) {
+          save(tpcc::district::tableID, tpcc::district::key(w, d));
+          for (int32_t c = 1; c <= CUSTOMER_PER_DISTRICT; ++c) {
+            save(tpcc::customer::tableID, tpcc::customer::key(w, d, c));
+          }
+        }
+        for (int32_t i = 1; i <= STOCK_PER_WAREHOUSE; ++i) {
+          save(tpcc::stock::tableID, tpcc::stock::key(w, i));
+        }
+      }
+    } else {
+      for (size_t table = 0; table < tables.schemas.size(); ++table) {
+        for (uint64_t key = 0; key < keys * tables.partitions; ++key) {
+          capture(table, key / keys, &key, key);
+        }
       }
     }
     file.close();
@@ -195,6 +219,23 @@ inline void recovery_test_event(RecoveryEvent event, XTRATransaction &txn) {
     test.record(txn, 2);
     test.crash("txn_locked");
   }
+  if (event == RecoveryEvent::Published && test.is_tpcc) {
+    std::vector<CXLWALLogger::RedoRecord> records;
+    CHECK(txn.get_cxl_logger()->read_frame(records));
+    CHECK_EQ(records.size(), 8u);
+    CHECK_EQ(txn.readSet.size(), 4u);
+    CHECK_EQ(txn.insertSet.size(), 4u);
+    for (size_t i = 0; i < txn.insertSet.size(); ++i) {
+      CHECK_EQ(records[i].header.type, 0u);
+      CHECK_EQ(records[i].header.table, txn.readSet[i].get_table_id());
+      CHECK(xtra_global_helper->is_table_in_cxl(records[i].header.table));
+      const auto &h = records[4 + i].header;
+      CHECK_EQ(h.type, 1u);
+      CHECK_EQ(h.table, txn.insertSet[i].get_table_id());
+      CHECK(!xtra_global_helper->is_table_in_cxl(h.table));
+    }
+    LOG(INFO) << "XTRA_TEST_WAL shared=4 private_inserts=4";
+  }
   if (event == RecoveryEvent::Published && test.scenario != "mid_unlock") {
     test.record(txn, 1);
     test.crash("wal_published");
@@ -252,8 +293,17 @@ class Host {
       } else if constexpr (std::is_same_v<Context, smallbank::Context>) {
         recovery.tables.add<smallbank::savings>();
         recovery.tables.add<smallbank::checking>();
+      } else if constexpr (std::is_same_v<Context, tpcc::Context>) {
+        CHECK(context.workloadType != tpcc::TPCCWorkloadType::TEST)
+            << "Use a TPC-C workload with host recovery";
+        CHECK(context.pre_migrate == "None" || context.pre_migrate == "NonPart")
+            << "TPC-C recovery requires fixed shared indexes. Use --pre_migrate=NonPart.";
+        recovery.tables.add<tpcc::warehouse>();
+        recovery.tables.add<tpcc::district>();
+        recovery.tables.add<tpcc::customer>();
+        recovery.tables.add<tpcc::stock>();
       } else {
-        LOG(ERROR) << "Host recovery supports YCSB RMW and SmallBank";
+        LOG(ERROR) << "Host recovery supports YCSB RMW, SmallBank and TPC-C";
         std::exit(EXIT_FAILURE);
       }
     }
@@ -280,6 +330,10 @@ class Host {
     workers = WorkerFactory::create_workers(id, db, context, workerStopFlag);
 
     if (context.host_recovery) {
+      for (size_t t = 0; t < db.get_table_num_per_partition(); ++t) {
+        CHECK_EQ(xtra_global_helper->is_table_in_cxl(t), recovery.tables.is_shared(t))
+            << "Unexpected placement for table " << t;
+      }
       initHostRecovery();
 #ifdef XTRA_RECOVERY_FAULT_INJECT
       recovery_test.init(context, db.global_total_commit);

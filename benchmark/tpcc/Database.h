@@ -24,6 +24,7 @@
 #include "core/Partitioner.h"
 #include "core/Table.h"
 #include "protocol/Pasha/MigrationManager.h"
+#include "protocol/XTRA/XTRAHelper.h"
 
 namespace star {
 namespace tpcc {
@@ -298,76 +299,8 @@ class Database {
     auto partitioner = PartitionerFactory::create_partitioner(
         context.partitioner, context.host_id, context.host_num);
 
-    // Consistency Condition 1
-    // Entries in the WAREHOUSE and DISTRICT tables must satisfy the relationship:
-    //      W_YTD = sum(D_YTD)
-    for (auto partitionID = 0u; partitionID < context.partition_num; partitionID++) {
-      if (partitioner->is_partition_replicated_on_me(partitionID) == false) {
-        continue;
-      }
-
-      // scan the warehouse table and get W_YTD
-      ITable *warehouse_table = tbl_warehouse_vec[partitionID].get();
-      warehouse::key wh_min_key = warehouse::key(0);
-      warehouse::key wh_max_key = warehouse::key(INT32_MAX);
-      std::vector<ITable::row_entity> warehouse_scan_results;
-
-      auto warehouse_scan_processor = [&](const void *key, std::atomic<uint64_t> *meta_ptr,
-                                          void *data_ptr, bool is_last_tuple) -> bool {
-        if (warehouse_table->compare_key(key, &wh_max_key) > 0)
-          return true;
-
-        // testing is single-threaded, so it is fine to make this assertion
-        CHECK(warehouse_table->compare_key(key, &wh_min_key) >= 0);
-
-        ITable::row_entity cur_row(key, warehouse_table->key_size(), meta_ptr, data_ptr,
-                                   warehouse_table->value_size());
-        warehouse_scan_results.push_back(cur_row);
-
-        return false;
-      };
-
-      warehouse_table->scan(&wh_min_key, warehouse_scan_processor);
-
-      // scan the district table and get sum(D_YTD)
-      ITable *district_table = tbl_district_vec[partitionID].get();
-      district::key district_min_key = district::key(0, 0);
-      district::key district_max_key = district::key(INT32_MAX, INT32_MAX);
-      std::vector<ITable::row_entity> district_scan_results;
-
-      auto district_scan_processor = [&](const void *key, std::atomic<uint64_t> *meta_ptr,
-                                         void *data_ptr, bool is_last_tuple) -> bool {
-        if (district_table->compare_key(key, &district_max_key) > 0)
-          return true;
-
-        // testing is single-threaded, so it is fine to make this assertion
-        CHECK(district_table->compare_key(key, &district_min_key) >= 0);
-
-        ITable::row_entity cur_row(key, district_table->key_size(), meta_ptr, data_ptr,
-                                   district_table->value_size());
-        district_scan_results.push_back(cur_row);
-
-        return false;
-      };
-
-      district_table->scan(&district_min_key, district_scan_processor);
-
-      // check consistency
-      const auto warehouse_row =
-          *reinterpret_cast<warehouse::value *>(warehouse_scan_results[0].data);
-      float W_YTD = warehouse_row.W_YTD;
-
-      float D_YTD_SUM = 0;
-      for (auto i = 0u; i < district_scan_results.size(); i++) {
-        const auto district_row =
-            *reinterpret_cast<district::value *>(district_scan_results[i].data);
-        D_YTD_SUM += district_row.D_YTD;
-      }
-
-      CHECK(W_YTD == D_YTD_SUM);
-    }
-
-    // Consistency Condition 2 & 3 & 4
+    // Condition 1 requires W_YTD = sum(D_YTD).
+    // Consistency conditions 2, 3 and 4
     // Entries in the DISTRICT, ORDER, and NEW-ORDER tables must satisfy the relationship:
     //      D_NEXT_O_ID - 1 = max(O_ID) = max(NO_O_ID)
     // Entries in the NEW-ORDER table must satisfy the relationship:
@@ -380,28 +313,18 @@ class Database {
         continue;
       }
 
-      // scan the district table and get D_NEXT_O_ID
-      ITable *district_table = tbl_district_vec[partitionID].get();
-      district::key district_min_key = district::key(0, 0);
-      district::key district_max_key = district::key(INT32_MAX, INT32_MAX);
-      std::vector<ITable::row_entity> district_scan_results;
-
-      auto district_scan_processor = [&](const void *key, std::atomic<uint64_t> *meta_ptr,
-                                         void *data_ptr, bool is_last_tuple) -> bool {
-        if (district_table->compare_key(key, &district_max_key) > 0)
-          return true;
-
-        // testing is single-threaded, so it is fine to make this assertion
-        CHECK(district_table->compare_key(key, &district_min_key) >= 0);
-
-        ITable::row_entity cur_row(key, district_table->key_size(), meta_ptr, data_ptr,
-                                   district_table->value_size());
-        district_scan_results.push_back(cur_row);
-
-        return false;
-      };
-
-      district_table->scan(&district_min_key, district_scan_processor);
+      // Condition 1 and the next order IDs must use the current home rows.
+      // Only the home host updates these rows and its workers are stopped.
+      const int32_t w = partitionID + 1;
+      const auto wh = read_for_check<warehouse>(context, partitionID, warehouse::key(w));
+      uint64_t D_NEXT_O_ID_vec[DISTRICT_PER_WAREHOUSE] = {};
+      float district_ytd = 0;
+      for (int32_t d = 1; d <= DISTRICT_PER_WAREHOUSE; ++d) {
+        const auto dist = read_for_check<district>(context, partitionID, district::key(w, d));
+        district_ytd += dist.D_YTD;
+        D_NEXT_O_ID_vec[d - 1] = dist.D_NEXT_O_ID;
+      }
+      CHECK_EQ(wh.W_YTD, district_ytd);
 
       // scan the order table and get O_ID
       ITable *order_table = tbl_order_vec[partitionID].get();
@@ -474,7 +397,6 @@ class Database {
       order_line_table->scan(&order_line_min_key, order_line_scan_processor);
 
       // check consistency
-      uint64_t D_NEXT_O_ID_vec[DISTRICT_PER_WAREHOUSE] = {0};
       uint64_t max_O_ID_vec[DISTRICT_PER_WAREHOUSE] = {0};
       uint64_t max_NO_O_ID_vec[DISTRICT_PER_WAREHOUSE] = {0};
       uint64_t min_NO_O_ID_vec[DISTRICT_PER_WAREHOUSE] = {0};
@@ -484,12 +406,6 @@ class Database {
 
       for (int i = 0; i < DISTRICT_PER_WAREHOUSE; i++) {
         min_NO_O_ID_vec[i] = INT32_MAX;
-      }
-
-      for (int i = 0; i < district_scan_results.size(); i++) {
-        const auto district_row =
-            *reinterpret_cast<district::value *>(district_scan_results[i].data);
-        D_NEXT_O_ID_vec[i] = district_row.D_NEXT_O_ID;
       }
 
       for (int i = 0; i < order_scan_results.size(); i++) {
@@ -580,8 +496,14 @@ class Database {
           context, cxl_memory, cxl_tbl_vecs[stockTableID],
           cxl_table_ptrs, stockTableID, partitionNum, sizeof(stock::value));
 
-      if (context.pre_migrate == "All") {
-        // if (true) {
+      if (context.host_recovery) {
+        benchmark::create_cxl_btree_table<Context, warehouse::key, warehouse::KeyComparator>(
+            context, cxl_memory, cxl_tbl_vecs[warehouse::tableID], cxl_table_ptrs,
+            warehouse::tableID, partitionNum, sizeof(warehouse::value));
+        benchmark::create_cxl_btree_table<Context, district::key, district::KeyComparator>(
+            context, cxl_memory, cxl_tbl_vecs[district::tableID], cxl_table_ptrs,
+            district::tableID, partitionNum, sizeof(district::value));
+      } else if (context.pre_migrate == "All") {
         auto warehouseTableID = warehouse::tableID;
         // Hash tables follow the same pattern for building cxl_tbl_vecs and cxl_table_ptrs
         benchmark::create_cxl_hashtable<warehouse::key>(
@@ -653,8 +575,14 @@ class Database {
           context, cxl_tbl_vecs[stockTableID],
           cxl_table_ptrs, stockTableID, partitionNum, sizeof(stock::value));
 
-      if (context.pre_migrate == "All") {
-        // if (true) {
+      if (context.host_recovery) {
+        benchmark::retrieve_cxl_btree_table<Context, warehouse::key, warehouse::KeyComparator>(
+            context, cxl_tbl_vecs[warehouse::tableID], cxl_table_ptrs,
+            warehouse::tableID, partitionNum, sizeof(warehouse::value));
+        benchmark::retrieve_cxl_btree_table<Context, district::key, district::KeyComparator>(
+            context, cxl_tbl_vecs[district::tableID], cxl_table_ptrs,
+            district::tableID, partitionNum, sizeof(district::value));
+      } else if (context.pre_migrate == "All") {
         auto warehouseTableID = warehouse::tableID;
         benchmark::retrieve_cxl_hashtable<warehouse::key>(
             cxl_tbl_vecs[warehouseTableID],
@@ -726,6 +654,16 @@ class Database {
       std::function<migration_result(ITable *, const void *, std::tuple<MetaDataType *, void *> &,
                                      bool)>
           move_in_func) {
+    // Recovery also shares the two home-warehouse tables with fixed key sets.
+    if (!cxl_tbl_vecs.empty() && !cxl_tbl_vecs[warehouse::tableID].empty()) {
+      for (auto &table : tbl_warehouse_vec) {
+        table->move_all_into_cxl(move_in_func);
+      }
+      for (auto &table : tbl_district_vec) {
+        table->move_all_into_cxl(move_in_func);
+      }
+    }
+
     // customer ID
     for (int i = 0; i < tbl_customer_vec.size(); i++) {
       tbl_customer_vec[i]->move_all_into_cxl(move_in_func);
@@ -759,6 +697,24 @@ class Database {
   }
 
  private:
+  template <class Table>
+  typename Table::value read_for_check(const Context &context, size_t partition,
+                                       const typename Table::key &key) {
+    if (!context.host_recovery || cxl_tbl_vecs.empty()) {
+      auto *data = find_table(Table::tableID, partition)->search_value(&key);
+      CHECK(data);
+      return *static_cast<typename Table::value *>(data);
+    }
+    auto *table = cxl_tbl_vecs[Table::tableID][partition];
+    auto *row = static_cast<XTRAMetadataShared *>(table->search(&key));
+    CHECK(row);
+    typename Table::value value;
+    cxl_invalidate_range_before_read(row, sizeof(*row) + sizeof(value));
+    CHECK(row->is_valid_for(key.get_plain_key()));
+    memcpy(&value, row->data, sizeof(value));
+    return value;
+  }
+
   void warehouseInit(std::size_t partitionID) {
     Random random;
     ITable *table = tbl_warehouse_vec[partitionID].get();

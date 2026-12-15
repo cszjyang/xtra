@@ -20,7 +20,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = 8
-WORKLOADS = ("ycsb", "smallbank")
+WORKLOADS = ("ycsb", "smallbank", "tpcc")
+TPCC_ROWS_PER_WAREHOUSE = 1 + 10 + 10 * 3000 + 100000
 FAULTS = ("txn_locked", "wal_published", "mid_unlock", "cascade_recoverer", "collision_stress")
 OVERHEAD = "fault_free_overhead"
 ROW = struct.Struct("<5Q")  # table, key, slot, target version, byte count
@@ -211,13 +212,10 @@ def deploy(options, remote):
             subprocess.run(
                 ssh(host, f"mkdir -p {remote}"), check=True, stdout=log, stderr=subprocess.STDOUT
             )
-        for name in (
-            "cxl_fence",
-            "bench_ycsb",
-            "bench_smallbank",
-            "bench_ycsb_recovery_test",
-            "bench_smallbank_recovery_test",
-        ):
+        binaries = ["cxl_fence"]
+        for workload in options.workloads:
+            binaries.extend([f"bench_{workload}", f"bench_{workload}_recovery_test"])
+        for name in binaries:
             subprocess.run(
                 utility("sync_files", options.build / name, remote, HOSTS),
                 check=True,
@@ -277,17 +275,21 @@ def run(options, workload, scenario, folder, enabled=True):
             "--use_cxl_transport=true",
             "--cxl_trans_entry_num=128",
             "--threads=1",
-            "--global_key_space=true",
             f"--partition_num={HOSTS}",
             f"--host_recovery={str(enabled).lower()}",
             f"--time_to_run={options.seconds}",
             f"--time_to_warmup={options.warmup}",
             f"--id={host}",
             f"--servers={servers}",
-            f"--keys={keys}",
             f"--cpu_core_id={core}",
             f"--hw_cc_budget={8 * slots}",
         ]
+        if workload == "tpcc":
+            cmd.extend(
+                ["--query=mixed", "--neworder_dist=9", "--payment_dist=90", "--pre_migrate=NonPart"]
+            )
+        else:
+            cmd.extend(["--global_key_space=true", f"--keys={keys}"])
         if workload == "ycsb":
             cmd.extend(["--query=rmw", "--keys_per_txn=4", "--read_write_ratio=0"])
         if vm:
@@ -378,11 +380,17 @@ def run(options, workload, scenario, folder, enabled=True):
         workload=workload,
         host_recovery=enabled,
         slots=slots,
-        keys_per_partition=keys,
+        keys_per_partition=TPCC_ROWS_PER_WAREHOUSE if workload == "tpcc" else keys,
         tps=tps,
         survivors=survivors,
         fenced_at_ns=fences,
     )
+    if workload == "tpcc":
+        for i in survivors:
+            check(
+                logs[i].count("TPC-C consistency check passed!") == 2,
+                f"Missing TPC-C consistency check on host {i}",
+            )
     if fault:
         check(
             0 in fences and len(fences) == (2 if scenario == "cascade_recoverer" else 1),
@@ -408,8 +416,15 @@ def run(options, workload, scenario, folder, enabled=True):
                     subprocess.run(ssh(i, f"cat {output / filename}"), check=True, stdout=f)
             for i in range(HOSTS):
                 subprocess.run(ssh(i, f"rm -f {output}/*.bin && rmdir {output}"), check=True)
-        rows = HOSTS * keys * (1 if workload == "ycsb" else 2)
+        rows = HOSTS * result["keys_per_partition"] * (2 if workload == "smallbank" else 1)
+        if workload == "tpcc" and scenario != "txn_locked":
+            check(
+                "XTRA_TEST_WAL shared=4 private_inserts=4" in logs[0],
+                "Missing mixed TPC-C WAL frame",
+            )
         result["audit"] = audit(folder, logs, scenario, slots, rows, fences, recovery)
+        if workload == "tpcc":
+            check(result["audit"]["interrupted_rows"] == 4, "Incomplete TPC-C write set")
     else:
         result["mean_tps"] = sum(statistics.mean(series[options.warmup :]) for series in tps)
     save(folder / "result.json", result)
@@ -445,10 +460,10 @@ def main():
     parser.add_argument("--mode", required=True, choices=("multiproc", "vm"))
     parser.add_argument("--output", type=Path, required=True, help="New directory for raw results")
     parser.add_argument("--build", type=Path, default=ROOT / "build/hcc")
-    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=WORKLOADS)
     parser.add_argument(
-        "--cases", nargs="+", choices=(*FAULTS, OVERHEAD), default=(*FAULTS, OVERHEAD)
+        "--workloads", "--workload", nargs="+", choices=WORKLOADS, default=WORKLOADS
     )
+    parser.add_argument("--cases", nargs="+", choices=(*FAULTS, OVERHEAD))
     parser.add_argument("--keys", type=int, default=256, help="Keys per partition in fault runs")
     parser.add_argument("--overhead-keys", type=int, default=2048)
     parser.add_argument("--slots", type=int, default=262144)
@@ -474,8 +489,12 @@ def main():
         deploy(options, options.remote)
 
     results = []
-    for scenario in options.cases:
+    for scenario in options.cases or (*FAULTS, OVERHEAD):
         for workload in options.workloads:
+            # Enabling TPC-C recovery also changes table placement. Include
+            # that comparison only when explicitly requested.
+            if workload == "tpcc" and scenario == OVERHEAD and not options.cases:
+                continue
             directory = options.output / workload / scenario
             print(f"Running {workload} {scenario}", flush=True)
             if scenario == OVERHEAD:

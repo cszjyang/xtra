@@ -8,9 +8,10 @@ It assumes the failed host can no longer write to the pool.
 ## Build and configuration
 
 Use the hardware cache-coherent (HCC) build with YCSB read-modify-write
-(`--query=rmw`) or SmallBank. Both workloads keep the shared indexes fixed
-during execution. TPC-C, the NHCC build and the Pasha baselines do not support
-host recovery.
+(`--query=rmw`), SmallBank or TPC-C. All three keep the shared indexes fixed
+during execution. The NHCC build and the Pasha baselines do not support
+host recovery. NHCC builds the fence and fault-test targets for compile
+checks only. It rejects recovery at runtime.
 
 After [setting up the host dependencies](../README.md#testbed-setup), run
 these commands from the repository root.
@@ -18,7 +19,8 @@ these commands from the repository root.
 ```bash
 cmake -S . -B build/hcc -DCMAKE_BUILD_TYPE=Release -DENABLE_LAMPORT_FAST=0
 cmake --build build/hcc -j8 --target bench_ycsb bench_smallbank bench_tpcc cxl_fence \
-  bench_ycsb_recovery_test bench_smallbank_recovery_test
+  bench_ycsb_recovery_test bench_smallbank_recovery_test bench_tpcc_recovery_test wal_frame_test
+build/hcc/wal_frame_test
 ```
 
 Recovery defaults to `--host_recovery=false`. To enable it manually, pass
@@ -31,6 +33,34 @@ By default, `--xtra_read_wait=true` lets an optimistic XTRA read wait up to
 64 µs for a conflicting writer during execution. A read that still encounters
 the lock restarts the transaction. Set `--xtra_read_wait=false` to restart
 immediately. Commit validation does not wait.
+
+Per-transaction phase timers default to off. Set `--detailed_timing=true`
+to collect the phase breakdown. Throughput counters and overall transaction
+latency remain available in both modes.
+
+## TPC-C recovery scope
+
+Use `--pre_migrate=NonPart` or the default `None`. With recovery off, XTRA
+shares `customer` and `stock`. With recovery on, it also places `warehouse`
+and `district` in fixed CXL indexes. Each host verifies the placement of
+every table before starting its workers. The `All` mode would introduce
+shared indexes that can split or merge during execution and is unsupported
+for TPC-C recovery.
+
+The WAL contains **all** redo records, including private inserts and deletes.
+After validating a whole frame, a survivor replays the four mutable shared
+tables and releases the failed host's directory locks. Other hosts can
+continue processing TPC-C transactions, including remote accesses to
+customers and stock in the failed host's warehouses.
+
+The failed host's `new_order`, `order`, `order_line` and `history` rows are
+volatile private DRAM state. Survivors cannot rebuild those tables from a
+single per-worker WAL slot. Restoring those partitions would require host
+persistence and a rejoin procedure. The `order_customer` and
+`customer_name_idx` indexes and read-only `item` table also stay local.
+At shutdown each survivor checks its home warehouse and district totals
+and compares the shared next order IDs with its own order tables. These
+checks cover surviving home partitions only.
 
 ## External fencing
 
@@ -56,9 +86,12 @@ driver handles this step automatically for its injected failures.
 
 1. Before execution, the worker invalidates any previous frame in its WAL slot.
    The first redo entry starts a frame. A read-only transaction creates none.
-   The worker writes back the header and redo entries and issues a store fence.
-   It then writes back a trailer containing the same header and a CRC32C over
-   the body, followed by a second store fence.
+   While appending records the worker computes a running payload CRC32C and
+   writes back completed cache lines after the first line. It finalizes the
+   header and writes back the first and remaining partial lines, then issues
+   a store fence. The trailer contains a copy of the header and the CRC32C
+   of the finalized header followed by the payload. A second store fence
+   completes the trailer writeback before the worker installs the updates.
 2. One survivor acquires the recovery lock and scans the Coordination Directory
    (CoordDir) for slots owned by workers of the fenced host. It checks each
    relevant frame's bounds, header, trailer and checksum.
@@ -76,12 +109,14 @@ driver handles this step automatically for its injected failures.
 
 Both modes run eight hosts with one worker each. Use a fresh output directory
 with room for binary traces and snapshots. Select a subset with
-`--workloads ycsb`, `--workloads smallbank` or `--cases` followed by case names.
+`--workloads ycsb smallbank`, `--workload=tpcc` or `--cases` followed by case
+names. Five TPC-C fault runs need about 7 GiB for snapshots and traces.
 
 ### One machine with eight processes
 
 ```bash
 python3 scripts/eval_host_recovery.py --mode multiproc --build build/hcc --output /tmp/xtra-recovery-local
+python3 scripts/eval_host_recovery.py --mode multiproc --build build/hcc --workload=tpcc --output /tmp/xtra-recovery-tpcc
 ```
 
 The driver sets `CXL_BACKEND=shm` and a unique `CXL_SHM_NAME` for
@@ -116,17 +151,25 @@ python3 scripts/eval_host_recovery.py --mode vm --build build/hcc --output /tmp/
 | `collision_stress` | Multiple rows sharing a single directory slot recover together. |
 | `fault_free_overhead` | Production throughput drops by less than 1% with recovery enabled. |
 
-Only the two recovery test binaries inject failures and record transaction
-values. The driver compares each host's trace with its commit count, replays
-the values independently of the WAL and compares every final row and slot
-version. A passing run has zero row differences, missing commits and active
-slots. Each survivor must commit after recovery. In `mid_unlock`, the driver
+Only the recovery test binaries inject failures and record transaction
+values. The TPC-C test uses a fixed transaction that updates one row in
+each of the four shared tables and inserts a new order, order, order line
+and history record locally. It verifies the presence of all eight records
+in the published WAL. The production benchmark uses its regular workload.
+
+The driver compares each host's trace with its commit count, replays
+the values independently of the WAL and compares every final shared row
+and slot version. A passing run has zero row differences, missing commits
+and active slots. Each survivor must commit after recovery. In `mid_unlock`, the driver
 delays fencing by 500 ms to allow a newer write. Recovery timing starts at
 the fence announcement.
 
 The overhead case uses the production binaries and alternates run order over
-four pairs per workload. It reports the percentage drop in mean aggregate
-throughput after warmup. Inspect `summary.json` under `--output` for the
+four pairs per workload. It runs by default for YCSB and SmallBank. Request
+`--workload=tpcc --cases fault_free_overhead` explicitly to include the
+combined cost of the placement change and recovery in mixed TPC-C. The
+driver reports the percentage drop in mean throughput after warmup.
+Inspect `summary.json` under `--output` for the
 audits and overhead, and each run's directory for commands, logs, exit codes
 and results. The driver exits with a failure status if an audit fails or
-either workload reaches 1% overhead.
+any requested overhead comparison reaches 1%.
